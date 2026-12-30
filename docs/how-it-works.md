@@ -95,7 +95,7 @@ Time and time zone, battery and charging, Wi-Fi and mobile network with the arro
   * The display's fences come from the driver's kernel queues (`drivers/kbase.h`), 0.14 ms for a pair (`tests/kbase.cc`).
   * MediaTek's allocator puts two files of its own before the picture's memory; the first one is not it (`native/screen.cc`).
   * Its memory may be uncached, and one atomic operation in it (the lock of the table behind a picture) ended in an SError and a kernel panic: the whole phone restarted. No atomics in the memory of pictures, and Mali phones ask for cached buffers.
-  * HarmonyOS' C library has no `pthread_cancel`; a driver that names it is not loaded (`drivers/mali/libc.c`).
+  * HarmonyOS' C library has no `pthread_cancel`; a driver that names it is not loaded (`drivers/mesa/compat.c`).
   * A shader of HarmonyOS reads a constant table out of range; `drivers/mali/mali.patch` keeps the read inside.
   * What moved showed pieces of the picture before, 16 pixels wide: a line of a cache, 64 bytes. The kernel driver lets every import share caches with the CPU, and the display reads memory only. Buffers for the screen are imported without that. In 60 pictures of a panel being dragged a count found 14088 such places before and 195 after, up to 3473 and 5 in one picture; the rest are letters that the count takes for them.
   * PanVK waits for fences from outside in `vkQueueSubmit`, on the CPU. Pictures a second while scrolling: 119 in the settings, 101 between the pages of the home screen, on a screen of 120 Hz.

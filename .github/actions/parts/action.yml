@@ -85,6 +85,10 @@ runs:
         git -C "$M" cat-file -e "$C^{commit}"
         if [ "$classic" = yes ]; then MESA=$M sh drivers/mesa/mesa.sh; fi
         if [ "$venus" = yes ]; then MESA=$M sh drivers/mesa/mesa.sh venus; fi
+    - name: Check packaged Venus ABI
+      if: inputs.only == '' && inputs.venus == 'yes'
+      shell: bash
+      run: '"$RUNNER_TEMP/py/bin/python3" drivers/mesa/check-venus.py'
     - name: Driver for Mali
       if: ${{ !cancelled() }}
       shell: bash

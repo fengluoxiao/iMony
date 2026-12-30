@@ -3,7 +3,7 @@
 # the system has (zink), output build/gles/*.so: HarmonyOS' web engine draws with nothing else, and Huawei's own driver only knows its own chip
 #   MESA=GIT_CHECKOUT sh drivers/mesa/mesa.sh       (Mesa 27.0.0-devel, commit 3942883ac0861246d0e275082177530b51612afc)
 #   MESA=GIT_CHECKOUT sh drivers/mesa/mesa.sh venus  builds the optional Venus ICD, build/vulkan.venus.so
-# Needed: meson, ninja, bison, flex, python3 with mako and pyyaml, Rust's rust-lld, and the headers (tools/sysroot.sh)
+# Needed: bison, flex, Python packages (requirements.txt), Rust's rust-lld, and the headers (tools/sysroot.sh)
 set -e; cd "$(dirname "$0")"; H=$PWD; R=$(cd "$H/../.." && pwd); cd "$R"; . tools/env.sh; cd "$H"; S=$(cd "$SYSROOT" && pwd); W=${MESA_BUILD:-$(cd "$R" && mkdir -p build/mesa && cd build/mesa && pwd)}; COMMIT=3942883ac0861246d0e275082177530b51612afc
 MODE=${1:-all}; case "$MODE" in all|vulkan|gles|venus) ;; *) echo "usage: $0 [all|vulkan|gles|venus]" >&2; exit 2;; esac
 OC=$(dirname "$LLD")/rust-objcopy; mkdir -p "$W/bin" "$W/lib"; ln -sf "$LLD" "$W/bin/ld.lld"; cp "$H/gnuar" "$W/bin/"; chmod 755 "$W/bin/gnuar"
@@ -13,6 +13,17 @@ if [ "$MODE" = venus ]; then PKG=pkg-config; PKGDIR=$W/drm-venus/lib/pkgconfig; 
 if [ "$MODE" = venus ]; then
   clang -target aarch64-linux-musl -O2 -fPIC -ffreestanding -c "$H/compat.c" -o "$W/lib/libc_compat.o"
   "$W/bin/gnuar" csr "$W/lib/libcxxshim.a" "$W/lib/cxx.o" "$W/lib/libc_compat.o"
+  # Kernarium's renderer backs Venus allocations with HOST3D shared memory,
+  # not a native dma-buf. Keep this bridge in the Venus build only: Turnip and
+  # zink must retain their ordinary Mesa capabilities.
+  if [ ! -e "$W/mesa/.msh-venus-host-memory" ]; then
+    patch -s -p1 -d "$W/mesa" < "$H/venus-host-memory.patch"
+    : > "$W/mesa/.msh-venus-host-memory"
+  fi
+  if [ ! -e "$W/mesa/.msh-venus-sync-export" ]; then
+    patch -s -p1 -d "$W/mesa" < "$H/venus-sync-export.patch"
+    : > "$W/mesa/.msh-venus-sync-export"
+  fi
 fi
 setup() { d=$1; vk=$2; shift 2; [ -f "$W/$d/build.ninja" ] || meson setup "$W/$d" "$W/mesa" --cross-file "$W/cross.ini" --wrap-mode=nodownload -Dbuildtype=release -Db_ndebug=true -Dplatforms= -Dvulkan-drivers=$vk -Dfreedreno-kmds=kgsl -Dopengl=false -Dglx=disabled -Dgbm=disabled -Dglvnd=disabled -Dllvm=disabled -Dshader-cache=enabled -Dshader-cache-max-size=256M -Dzstd=disabled -Dzlib=disabled -Dexpat=disabled -Dxmlconfig=disabled -Dlibunwind=disabled -Dvalgrind=disabled -Dbuild-tests=false -Dvideo-codecs= -Dtools= -Dvulkan-icd-dir=x "$@" > "$W/$d-setup.log" 2>&1 || { tail -8 "$W/$d-setup.log"; exit 1; }; }
 make() { d=$1; shift; ninja -C "$W/$d" "$@" > "$W/link.log" 2>&1 || { grep -E 'error|FAILED' "$W/link.log" | head; exit 1; }; }
@@ -33,9 +44,10 @@ if [ "$MODE" = venus ]; then
   setup venus virtio -Dgallium-drivers= -Dgles1=disabled -Dgles2=disabled -Degl=disabled
   rm -f "$W/venus/src/virtio/vulkan/libvulkan_virtio.so"
   make venus src/virtio/vulkan/libvulkan_virtio.so
-  DYLD_LIBRARY_PATH=${OC%/lib/rustlib*}/lib LD_LIBRARY_PATH=${OC%/lib/rustlib*}/lib "$OC" --strip-unneeded "$W/venus/src/virtio/vulkan/libvulkan_virtio.so" "$O/vulkan.venus.so"
-  N=$(command -v llvm-nm || ls /usr/lib/llvm-*/bin/llvm-nm 2>/dev/null | head -1); [ -n "$N" ] || { echo "llvm-nm is required to check the Venus ABI" >&2; exit 1; }
-  if "$N" -D --undefined-only "$O/vulkan.venus.so" | grep -E ' pthread_(cancel|setcanceltype)(@.*)?$'; then echo "Venus still imports a cancellation function that HarmonyOS does not export" >&2; exit 1; fi
+  venus_tmp=$(mktemp "$O/.vulkan.venus.so.XXXXXX"); trap 'rm -f "$venus_tmp"' EXIT
+  DYLD_LIBRARY_PATH=${OC%/lib/rustlib*}/lib LD_LIBRARY_PATH=${OC%/lib/rustlib*}/lib "$OC" --strip-unneeded "$W/venus/src/virtio/vulkan/libvulkan_virtio.so" "$venus_tmp"
+  (cd "$R" && VENUS_HARMONY_LIBC=${VENUS_HARMONY_LIBC:-} python3 "$H/check-venus.py" "$venus_tmp" --sysroot-libc "$S/lib/libc.so")
+  mv -f "$venus_tmp" "$O/vulkan.venus.so"
   ls -la "$O/vulkan.venus.so"
   exit 0
 fi
