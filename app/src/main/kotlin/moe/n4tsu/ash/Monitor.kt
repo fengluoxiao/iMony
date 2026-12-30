@@ -16,9 +16,17 @@ import java.io.RandomAccessFile
 class Monitor(private val c: Context, private val id: String, private val frames: () -> Long, private val recovery: () -> Boolean, private val show: (droidmony.State) -> Unit) : Thread("monitor") {
     private val run = File(Store.folder(c, id), "run"); private val root = Store.root(c, id)
     @Volatile var overlay = false
+    private var gpuProblem: String? = null
     /** Set by the runtime's side: files are being prepared, HarmonyOS runs, it is switching off. */
     @Volatile var phase = Stage.PREPARE
-        set(v) { if (v == Stage.PREPARE || v == Stage.RECOVERY) { since = SystemClock.elapsedRealtime(); took.clear(); done = false; asked = 0; fresh() }; field = v }
+        set(v) {
+            if (v == Stage.PREPARE || v == Stage.RECOVERY) { since = SystemClock.elapsedRealtime(); took.clear(); done = false; asked = 0; fresh() }
+            if (v == Stage.INIT) {
+                gpuProblem = Limits.gpuProblem(root)
+                if (Limits.virtioGpu) android.util.Log.i("msh", gpuProblem ?: "Trying the experimental Venus driver in HarmonyOS")
+            }
+            field = v
+        }
     private var since = SystemClock.elapsedRealtime(); private val took = java.util.concurrent.ConcurrentHashMap<Stage, Long>()
     @Volatile private var done = false; private var asked = 0L; @Volatile private var over = false
 
@@ -35,7 +43,7 @@ class Monitor(private val c: Context, private val id: String, private val frames
     private fun more(f: File, from: Long): String = try { RandomAccessFile(f, "r").use { r -> val n = r.length(); if (n <= from) "" else { r.seek(from); ByteArray(minOf(n - from, 1L shl 20).toInt()).also { r.readFully(it) }.toString(Charsets.ISO_8859_1) } } } catch (e: IOException) { "" }
     /** Why this start cannot succeed, as soon as the system says so; null as long as it can. */
     @Synchronized fun fault(): Fault? { val now = SystemClock.elapsedRealtime(); if (phase != Stage.INIT || start.up || start.fault != null || now - looked < 400) return start.fault; looked = now
-        val t = more(kmsg, read); read += t.length; start.feed(t); start.driver(more(mesa, mesaFrom)); if (!Limits.gpu) start.without(if (Limits.virtioGpu) "Virtio Vulkan detected, but Droidmony has no HarmonyOS-compatible Virtio renderer yet" else "/dev/kgsl-3d0, /dev/mali0: no such device (${android.os.Build.SOC_MANUFACTURER} ${android.os.Build.SOC_MODEL})"); return start.fault }
+        val t = more(kmsg, read); read += t.length; start.feed(t); start.driver(more(mesa, mesaFrom)); gpuProblem?.let(start::without); return start.fault }
     /** The same after init has ended by itself; `code`: 42 and 43 are HarmonyOS' own wish to restart and to switch off. */
     @Synchronized fun over(code: Int): Fault? { while (true) { val t = more(kmsg, read); if (t.isEmpty()) break; read += t.length; start.feed(t) }; start.driver(more(mesa, mesaFrom)); start.over(code, code == 42 || code == 43, listOf("init.log", "rt.log").flatMap { n -> Store.read(File(run, n)).lines().filter { it.isNotBlank() }.takeLast(4) }); return start.fault }
     @Synchronized private fun load() = start.load

@@ -16,7 +16,7 @@
     <string name="what_it_takes_to_run">執行 HarmonyOS 需要符合以下條件。</string>
     <string name="chip">晶片</string>
     <string name="needs_adreno_or_mali">%1$s（需要：Adreno 或 Mali GPU）</string>
-    <string name="virtio_vulkan_no_renderer">%1$s（偵測到 Virtio Vulkan；Droidmony 尚無 HarmonyOS 繪圖後端）</string>
+    <string name="virtio_vulkan_experimental">%1$s（Virtio Vulkan，實驗支援）</string>
     <string name="needs_12_or_newer">%1$s（需要：12 或更新版本）</string>
     <string name="kernel">核心</string>
     <string name="needs_4_19_or_newer">%1$s（需要：4.19 或更新版本）</string>

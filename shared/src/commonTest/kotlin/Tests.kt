@@ -19,6 +19,14 @@ class Tests {
         assertEquals(mapOf("FD_DEV_FEATURES" to "enable_tp_ubwc_flag_hint=1"), Graphics.environment("SM8550", false) { 1 })
     }
 
+    @Test fun graphicsStartNeedsTheDeployedVenusDriverAndAnOpenRenderNode() {
+        assertNull(Graphics.startBlock(GpuSupport.NATIVE, virtioNode = false, venusStaged = false))
+        assertEquals(GpuStartBlock.NO_GPU, Graphics.startBlock(GpuSupport.NONE, virtioNode = true, venusStaged = true))
+        assertEquals(GpuStartBlock.VIRTIO_NODE, Graphics.startBlock(GpuSupport.VIRTIO_EXPERIMENTAL, virtioNode = false, venusStaged = true))
+        assertEquals(GpuStartBlock.NO_VENUS, Graphics.startBlock(GpuSupport.VIRTIO_EXPERIMENTAL, virtioNode = true, venusStaged = false))
+        assertNull(Graphics.startBlock(GpuSupport.VIRTIO_EXPERIMENTAL, virtioNode = true, venusStaged = true))
+    }
+
     @Test fun glow() {
         val g = Glow(); fun panel(n: Int) = n * Glow.FULL / 255
         assertEquals(143, g.android(143 / 255f, 0)); assertEquals(1, Glow().android(0f, 0)); assertEquals(255, Glow().android(1f, 0))

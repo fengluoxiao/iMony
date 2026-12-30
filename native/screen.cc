@@ -14,6 +14,7 @@ void*memset(void*,int,size_t); void*memcpy(void*,const void*,size_t); size_t str
 struct AHB; struct AHBDesc{ u32 w,h,layers,format; u64 usage; u32 stride,r0; u64 r1; }; struct NH{ int version,numFds,numInts,data[]; };
 int AHardwareBuffer_allocate(const AHBDesc*,AHB**); void AHardwareBuffer_describe(const AHB*,AHBDesc*); void AHardwareBuffer_release(AHB*); const NH*AHardwareBuffer_getNativeHandle(const AHB*);
 struct Win; struct SC; struct Tx; struct Stats; Win*ANativeWindow_fromSurface(void*env,void*surface); void ANativeWindow_release(Win*);
+ int shutdown(int,int); void ASurfaceTransactionStats_getASurfaceControls(Stats*,SC***,size_t*); void ASurfaceTransactionStats_releaseASurfaceControls(SC**);
 SC*ASurfaceControl_createFromWindow(Win*,const char*); SC*ASurfaceControl_create(SC*,const char*); void ASurfaceControl_acquire(SC*); void ASurfaceControl_release(SC*); Tx*ASurfaceTransaction_create(); void ASurfaceTransaction_delete(Tx*); void ASurfaceTransaction_apply(Tx*);
 void ASurfaceTransaction_setBuffer(Tx*,SC*,AHB*,int fence); void ASurfaceTransaction_setVisibility(Tx*,SC*,signed char); void ASurfaceTransaction_setDesiredPresentTime(Tx*,long); void ASurfaceTransaction_setZOrder(Tx*,SC*,int); void ASurfaceTransaction_setGeometry(Tx*,SC*,const ARect&src,const ARect&dst,int tr); void ASurfaceTransaction_setBufferAlpha(Tx*,SC*,float); void ASurfaceTransaction_setBufferTransparency(Tx*,SC*,signed char); void ASurfaceTransaction_setColor(Tx*,SC*,float,float,float,float,int); void ASurfaceTransaction_setOnComplete(Tx*,void*,void(*)(void*,Stats*)); void ASurfaceTransaction_setFrameRate(Tx*,SC*,float,signed char); void ASurfaceTransaction_reparent(Tx*,SC*,SC*);
 void ASurfaceTransaction_setCrop(Tx*,SC*,const ARect&);
@@ -28,10 +29,45 @@ static Buf*buf_get(u64 ino,int pin){ bl.lock(); Buf*b=bufs[ino&255]; while(b&&b-
 static void buf_drop(u64 ino,int pin,bool dead){ bl.lock(); for(Buf**p=&bufs[ino&255];*p;p=&(*p)->next)if((*p)->ino==ino){ Buf*b=*p; b->pins-=pin; b->dead|=dead; if(b->dead&&b->pins<=0){ *p=b->next; nbuf--; bl.unlock(); AHardwareBuffer_release(b->b); delete b; return; } break; } bl.unlock(); }
 void*operator new(size_t n){ extern void*malloc_(size_t)__asm__("malloc"); void*p=malloc_(n); memset(p,0,n); return p; } void operator delete(void*p)noexcept{ extern void free_(void*)__asm__("free"); free_(p); } void operator delete(void*p,size_t)noexcept{ operator delete(p); }
 static bool put(int s,const DMsg&m,size_t n,int fd,int how=0x4000){ iovec v={(void*)&m,n}; struct{ u64 len; int level,type; int fd,pad; }c={20,1,1,fd,0}; msghdr h; memset(&h,0,sizeof h); h.iov=&v; h.iovlen=1; if(fd>=0){ h.control=&c; h.controllen=sizeof c; } return sendmsg(s,&h,how)==(ssize_t)n; }
-static int get(int s,DMsg&m,int*fds,int cap){ iovec v={&m,sizeof m}; alignas(8) u8 c[128]; msghdr h; memset(&h,0,sizeof h); h.iov=&v; h.iovlen=1; h.control=c; h.controllen=sizeof c; ssize_t r=recvmsg(s,&h,0x40000000); if(r<(ssize_t)D_HEAD)return -1; int n=0; if(h.controllen>=16){ u64 len; memcpy(&len,c,8); int k=(int)(len-16)/4; for(int i=0;i<k;i++){ int f; memcpy(&f,c+16+4*i,4); if(n<cap)fds[n++]=f; else close(f); } } return n; }
+static int get(int s,DMsg&m,int*fds,int cap,size_t&bytes){ iovec v={&m,sizeof m}; alignas(8) u8 c[128]; msghdr h; memset(&h,0,sizeof h); h.iov=&v; h.iovlen=1; h.control=c; h.controllen=sizeof c; ssize_t r;
+  do r=recvmsg(s,&h,0x40000000); while(r<0&&*__errno()==4); if(r<0)return -1;
+  int n=0; bool extra=false; struct Head{ u64 len; int level,type; };
+  for(size_t off=0;off+sizeof(Head)<=h.controllen;){ Head a; memcpy(&a,c+off,sizeof a); if(a.len<sizeof a||a.len>h.controllen-off)break;
+    if(a.level==1&&a.type==1)for(size_t i=sizeof a;i+sizeof(int)<=a.len;i+=sizeof(int)){ int f; memcpy(&f,c+off+i,sizeof f); if(n<cap)fds[n++]=f; else { close(f); extra=true; } }
+    off+=(a.len+7)&~7ull; }
+  if(r<(ssize_t)D_HEAD||(h.flags&0x28)||extra){ for(int i=0;i<n;i++)close(fds[i]); return -1; } // MSG_TRUNC | MSG_CTRUNC
+  bytes=(size_t)r; return n; }
 // ---- the screen ----
-static SC*root,*sc[D_MAXL]; static Win*cur_win; static u64 onsc[D_MAXL]; static bool shown[D_MAXL]; static Lk sl; static int W,H,HZ=120,DPI=400; static int comp=-1; static u64 last_done,frames,pulse; /* pulse: when the last picture came and which it was, in one number (Rate.kt) */ static bool visible; static Lk cl;
-static void tell(u32 type,u64 seq){ cl.lock(); if(comp>=0){ DMsg m; memset(&m,0,D_HEAD); m.type=type; m.seq=seq; put(comp,m,D_HEAD,-1,type==D_VSYNC?0x4040:0x4000); } cl.unlock(); } // a beat that finds no room is dropped, nothing may wait behind it
+static SC*root,*sc[D_MAXL]; static Win*cur_win; static u64 onsc[D_MAXL]; static bool shown[D_MAXL],shown_sync; static Lk sl; static int W,H,HZ=120,DPI=400; static u64 frames,pulse; /* pulse: when the last picture came and which it was, in one number (Rate.kt) */ static bool visible;
+struct DisplayLink{ u64 epoch; bool sync; }; static Lk cl; static int comp=-1; static DisplayLink display;
+// The synchronous peer has one outstanding frame; a surface detach can add more previous buffers to release.
+static u64 pending_release,last_release; static u32 retiring; static bool release_ready,release_failed;
+static bool reply(u32 type,u64 seq,int how=0x4000){ DMsg m; memset(&m,0,D_HEAD); m.type=type; m.seq=seq; return put(comp,m,D_HEAD,-1,how); }
+static bool active(DisplayLink link){ return comp>=0&&link.epoch&&display.epoch==link.epoch; } // cl is held
+static DisplayLink display_link(){ cl.lock(); DisplayLink link=comp<0?DisplayLink{}:display; cl.unlock(); return link; }
+static void tell(u32 type,u64 seq){ cl.lock(); if(comp>=0&&!release_failed)reply(type,seq,type==D_VSYNC?0x4040:0x4000); cl.unlock(); } // a beat that finds no room is dropped
+static DisplayLink display_open(int s,bool sync){ cl.lock(); if(comp>=0&&display.sync)shutdown(comp,2); comp=s; display={display.epoch+1,sync}; pending_release=last_release=0; retiring=0; release_ready=release_failed=false; auto link=display; cl.unlock(); return link; }
+static bool display_current(DisplayLink link){ cl.lock(); bool ok=active(link)&&!release_failed; cl.unlock(); return ok; }
+static void display_fail(u64 seq,const char*why){ // cl is held
+  if(release_failed)return;
+  release_failed=true; if(pending_release)seq=pending_release;
+  LOG("Virtio display release failed (frame %llu): %s",(unsigned long long)seq,why);
+  reply(D_RELEASE_FAILED,seq); shutdown(comp,2);
+}
+static void release_if_ready(){ // cl is held
+  if(!pending_release||!release_ready||retiring||release_failed)return;
+  if(!reply(D_DONE,pending_release)){ display_fail(pending_release,"completion reply could not be sent"); return; }
+  last_release=pending_release; pending_release=0; release_ready=false;
+}
+static bool begin_frame(DisplayLink link,u64 seq){ cl.lock(); bool ok=active(link)&&!release_failed;
+  if(ok&&link.sync){ if(!seq||seq<=last_release||pending_release){ display_fail(seq,"unexpected frame sequence"); ok=false; } else pending_release=seq; }
+  cl.unlock(); return ok; }
+static void finish_frame(DisplayLink link,u64 seq,const char*error=nullptr){ cl.lock();
+  if(active(link)&&!release_failed){ if(!link.sync)reply(D_DONE,seq,0x4000);
+    else if(pending_release==seq){ if(error)display_fail(seq,error); else { release_ready=true; release_if_ready(); } } }
+  cl.unlock(); }
+static void retire_begin(DisplayLink link){ cl.lock(); if(active(link))retiring++; cl.unlock(); }
+static void retire_end(DisplayLink link,const char*error){ cl.lock(); if(active(link)){ if(retiring)retiring--; if(error)display_fail(0,error); else release_if_ready(); } cl.unlock(); }
 // What the panel shows (its layers with their buffers) can be held, to make a small picture of it: when HarmonyOS' screen is left, sent to sleep or switched off. Nothing of it runs for each picture but the copy of the list.
 // Android 14 on: a picture whose white is brighter than an ordinary white
 static void(*bright)(Tx*,SC*,float,float); static void(*space)(Tx*,SC*,int); static float over[D_MAXL];
@@ -44,8 +80,48 @@ static void paint(Held*q,u32*out,int w,int h){ for(u32 i=0;i<q->n;i++){ DLayer&d
   float kx=(float)q->w/(float)w,ky=(float)q->h/(float)h,dw=(float)d.dst[2],dh=(float)d.dst[3]; int turn=(int)(d.flags>>2&3); for(int y=0;y<h;y++){ float py=((float)y+.5f)*ky-(float)d.dst[1]; if(py<0||py>=(float)d.dst[3])continue; for(int x=0;x<w;x++){ float px=((float)x+.5f)*kx-(float)d.dst[0]; if(px<0||px>=(float)d.dst[2])continue; u32 c[4]={d.color&255,d.color>>8&255,d.color>>16&255,255};
       if(mem){ u32 s[4]={}; for(int j=0;j<9;j++){ float u=(px+(float)(j%3-1)*kx/3)/dw,v0=(py+(float)(j/3-1)*ky/3)/dh; unturn(turn,u,v0); int ux=d.crop[0]+(int)(u*(float)d.crop[2]),uy=d.crop[1]+(int)(v0*(float)d.crop[3]); if(ux<0)ux=0; if(uy<0)uy=0; if(ux>=(int)a.stride)ux=(int)a.stride-1; if(uy>=(int)a.h)uy=(int)a.h-1; u32 v=((u32*)mem)[(size_t)uy*a.stride+(size_t)ux]; if(a.format==0x2b){ s[0]+=v>>2&255; s[1]+=v>>12&255; s[2]+=v>>22&255; s[3]+=(v>>30)*85; } else { s[0]+=v&255; s[1]+=v>>8&255; s[2]+=v>>16&255; s[3]+=v>>24; } } for(int k=0;k<4;k++)c[k]=s[k]/9; if(d.flags&2||a.format==2)c[3]=255; }
       u32 al=(u32)(d.alpha*256),o=out[y*w+x],left=256-(c[3]*al>>8)*256/255,r=0; for(int k=0;k<3;k++){ u32 was=o>>(16-8*k)&255,v=(c[k]*(d.flags&1?c[3]*al/255:al)+was*left)>>8; r|=(v>255?255:v)<<(16-8*k); } out[y*w+x]=r|0xff000000; } } if(mem)AHardwareBuffer_unlock(b->b,nullptr); } }
-struct Flight{ u64 seq; int n; struct{ SC*s; u64 old; }l[D_MAXL]; };
-static void complete(void*p,Stats*st){ Flight*f=(Flight*)p; for(int i=0;i<f->n;i++){ int fd=ASurfaceTransactionStats_getPreviousReleaseFenceFd(st,f->l[i].s); ASurfaceControl_release(f->l[i].s); if(fd>=0){ pollfd q={fd,1,0}; poll(&q,1,100); close(fd); } if(f->l[i].old)buf_drop(f->l[i].old,1,false); } tell(D_DONE,f->seq); delete f; }
+struct Flight{ DisplayLink link; u64 seq; int n; bool detach; struct{ SC*s; u64 old; }l[D_MAXL]; };
+static void close_fences(const int*fds,int n){ for(int i=0;i<n;i++)if(fds[i]>=0)close(fds[i]); }
+static u64 mono(){ timespec t; return clock_gettime(1,&t)?0:(u64)t.s*1000000000ull+(u64)t.n; }
+static const char*wait_fences(const int*fds,int n){ // One deadline for all sync files, including interrupted waits.
+  if(!n)return nullptr;
+  u64 t=mono(); if(!t)return "monotonic clock unavailable";
+  const u64 until=t+2000000000ull;
+  pollfd q[D_MAXL+1]; for(int i=0;i<n;i++)q[i]={fds[i],1,0};
+  int left=n;
+  while(left){ t=mono(); if(!t||t>=until)return "fence timed out";
+    int r=poll(q,n,(int)((until-t+999999)/1000000));
+    if(r<0){ if(*__errno()==4)continue; return "fence poll failed"; }
+    if(!r)return "fence timed out";
+    for(int i=0;i<n;i++)if(q[i].fd>=0&&q[i].rev){ if(q[i].rev&(8|32))return "fence reported an error"; if(!(q[i].rev&(1|16)))return "fence reported no completion"; q[i].fd=-1; q[i].rev=0; left--; }
+  }
+  return nullptr;
+}
+static const char*previous_released(Flight*f,Stats*st){
+  bool needs_stats=false; for(int i=0;i<f->n;i++)needs_stats|=f->l[i].old!=0; if(!needs_stats)return nullptr;
+  if(!st)return "missing SurfaceControl completion stats";
+  SC** controls=nullptr; size_t count=0; ASurfaceTransactionStats_getASurfaceControls(st,&controls,&count);
+  int fds[D_MAXL],n=0; const char*error=nullptr;
+  for(int i=0;i<f->n;i++)if(f->l[i].old){
+    size_t j=0; while(j<count&&controls[j]!=f->l[i].s)j++;
+    if(j==count){ error="previous buffer is absent from SurfaceControl completion"; break; }
+    *__errno()=0; int fd=ASurfaceTransactionStats_getPreviousReleaseFenceFd(st,f->l[i].s);
+    if(fd>=0)fds[n++]=fd;
+    else if(*__errno()&&*__errno()!=9){ error="previous release fence could not be copied"; break; } // NO_FENCE can return EBADF from dup(-1)
+  }
+  if(controls)ASurfaceTransactionStats_releaseASurfaceControls(controls);
+  if(!error)error=wait_fences(fds,n);
+  close_fences(fds,n); return error;
+}
+static void complete(void*p,Stats*st){ Flight*f=(Flight*)p;
+  const char*error=f->link.sync?previous_released(f,st):nullptr;
+  for(int i=0;i<f->n;i++){
+    if(!f->link.sync){ int fd=ASurfaceTransactionStats_getPreviousReleaseFenceFd(st,f->l[i].s); if(fd>=0){ pollfd q={fd,1,0}; poll(&q,1,100); close(fd); } }
+    ASurfaceControl_release(f->l[i].s); if(f->l[i].old)buf_drop(f->l[i].old,1,false);
+  }
+  if(f->detach)retire_end(f->link,error); else finish_frame(f->link,f->seq,error);
+  delete f;
+}
 // Every picture gets a refresh of the panel of its own. Given to Android as soon as they were finished, a fifth of the pictures of a fluent movement came in pairs for the
 // same refresh: Android dropped the first of the two and the next refresh had none.
 static u64 beat_at,beat_len=8333333,slot;
@@ -69,17 +145,43 @@ static bool layer(Tx*t,u32 i,const DLayer&d,int*fence){
   }
   return true;
 }
+static bool valid_frame(const DMsg&m,size_t bytes,int nf){
+  if(!m.n||m.n>D_MAXL||bytes!=D_HEAD+m.n*sizeof(DLayer))return false;
+  u32 used=0; for(u32 i=0;i<m.n;i++){ int k=m.l[i].fence; if(k< -1||k>=nf)return false; if(k>=0){ if(used&(1u<<k))return false; used|=1u<<k; } }
+  return used==(1u<<nf)-1;
+}
 // The picture goes to Android only when the GPU has finished it: with the fence alone the panel showed pictures that were still being drawn (flicker that no recording shows).
-static void show(DMsg&m,int*fds,int nf){ for(int i=0;i<nf;i++){ pollfd q={fds[i],1,0}; poll(&q,1,1000); }
+static void show(DisplayLink link,DMsg&m,size_t bytes,int*fds,int nf){
+  if(!begin_frame(link,m.seq)){ close_fences(fds,nf); return; }
+  if(link.sync){ const char*error=valid_frame(m,bytes,nf)?wait_fences(fds,nf):"malformed display frame";
+    if(error){ close_fences(fds,nf); finish_frame(link,m.seq,error); return; } }
+  else for(int i=0;i<nf;i++){ pollfd q={fds[i],1,0}; poll(&q,1,1000); }
   if(pace&&pace*2<=HZ){ static u64 before; timespec x; clock_gettime(1,&x); u64 at=(u64)x.s*1000000000+(u64)x.n,next=before+1000000000/(u32)pace; if(next>at&&next-at<100000000){ usleep((u32)((next-at)/1000)); at=next; } before=at; } // small, in the app's pages: HarmonyOS waits with the next picture until this one was taken
-  sl.lock(); if(!visible||!root){ sl.unlock(); for(int i=0;i<nf;i++)close(fds[i]); tell(D_DONE,m.seq); return; }
-  Tx*t=ASurfaceTransaction_create(); Flight*f=new Flight; f->seq=m.seq; bool used[D_MAXL+1]={}; if(m.n>D_MAXL)m.n=D_MAXL; if(!frames++)LOG("first picture: %u layers",m.n); { timespec x; clock_gettime(1,&x); __atomic_store_n(&pulse,((u64)x.s*1000000+(u64)x.n/1000)<<20|(frames&0xfffff),__ATOMIC_RELAXED); } now_n=m.n; memcpy(now_l,m.l,m.n*sizeof(DLayer));
+  sl.lock(); if(!display_current(link)){ sl.unlock(); close_fences(fds,nf); return; }
+  if(!visible||!root){ const char*error=link.sync&&root?"hidden surface still owns display buffers":nullptr; sl.unlock(); close_fences(fds,nf); finish_frame(link,m.seq,error); return; }
+  Tx*t=ASurfaceTransaction_create(); if(!t){ sl.unlock(); close_fences(fds,nf); finish_frame(link,m.seq,"SurfaceControl transaction allocation failed"); return; }
+  Flight*f=new Flight{}; f->link=link; f->seq=m.seq; shown_sync=link.sync; bool used[D_MAXL]={}; if(m.n>D_MAXL)m.n=D_MAXL; if(!frames++)LOG("first picture: %u layers",m.n); { timespec x; clock_gettime(1,&x); __atomic_store_n(&pulse,((u64)x.s*1000000+(u64)x.n/1000)<<20|(frames&0xfffff),__ATOMIC_RELAXED); } now_n=m.n; memcpy(now_l,m.l,m.n*sizeof(DLayer));
   for(u32 i=0;i<m.n;i++){ DLayer&d=m.l[i]; u64 old=onsc[i];
     if(!layer(t,i,d,d.fence>=0&&d.fence<nf?&fds[d.fence]:nullptr))continue;
     f->l[f->n++]={sc[i],old}; used[i]=true; }
   for(int i=0;i<D_MAXL;i++)if(!used[i]&&shown[i]){ ASurfaceTransaction_setVisibility(t,sc[i],0); ASurfaceTransaction_setBuffer(t,sc[i],nullptr,-1); f->l[f->n].s=sc[i]; f->l[f->n++].old=onsc[i]; onsc[i]=0; shown[i]=false; }
   for(int i=0;i<f->n;i++)ASurfaceControl_acquire(f->l[i].s); // a turn can replace the surface before complete()
-  if(u64 at=next_slot())ASurfaceTransaction_setDesiredPresentTime(t,(long)at); ASurfaceTransaction_setOnComplete(t,f,complete); ASurfaceTransaction_apply(t); ASurfaceTransaction_delete(t); sl.unlock(); for(int i=0;i<nf;i++)if(fds[i]>=0)close(fds[i]); }
+  if(u64 at=next_slot())ASurfaceTransaction_setDesiredPresentTime(t,(long)at); ASurfaceTransaction_setOnComplete(t,f,complete); ASurfaceTransaction_apply(t); ASurfaceTransaction_delete(t); sl.unlock(); close_fences(fds,nf); }
+static bool detach_root(DisplayLink link){ // sl is held
+  Tx*t=ASurfaceTransaction_create(); if(!t)return false;
+  const bool strict=shown_sync||link.sync;
+  Flight*f=nullptr;
+  if(strict){ now_n=0;
+    for(int i=0;i<D_MAXL;i++)if(sc[i]&&onsc[i]){
+      if(!f){ f=new Flight{}; f->link={link.sync?link.epoch:0,true}; f->detach=true; }
+      ASurfaceTransaction_setBuffer(t,sc[i],nullptr,-1); ASurfaceControl_acquire(sc[i]); f->l[f->n++]={sc[i],onsc[i]};
+    }
+  }
+  if(f){ retire_begin(f->link); ASurfaceTransaction_setOnComplete(t,f,complete); }
+  ASurfaceTransaction_reparent(t,root,nullptr); ASurfaceTransaction_apply(t); ASurfaceTransaction_delete(t);
+  for(int i=0;i<D_MAXL;i++){ if(onsc[i]&&(!strict||!sc[i]))buf_drop(onsc[i],1,false); if(sc[i])ASurfaceControl_release(sc[i]); sc[i]=nullptr; onsc[i]=0; shown[i]=false; over[i]=0; }
+  ASurfaceControl_release(root); root=nullptr; shown_sync=false; return true;
+}
 // A new surface shows at once what the last one showed: HarmonyOS itself draws again only when something changes.
 static void again(){ Tx*t=ASurfaceTransaction_create(); ASurfaceTransaction_setCrop(t,root,viewport.place({0,0,W,H}));
   for(u32 i=0;i<now_n;i++)layer(t,i,now_l[i],nullptr);
@@ -178,8 +280,22 @@ static void wifi_reset(){
 }
 // how bright HarmonyOS wants the panel; -1 when it has ended
 static const int LF=eventfd(0,02000000); static int lit_n=-1; static void lit(int n){ __atomic_store_n(&lit_n,n,__ATOMIC_RELEASE); u64 o=1; write(LF,&o,8); }
-static void*serve(void*p){ int s=(int)(long)p; DMsg*m=new DMsg; Snd*snd=nullptr; int fds[D_MAXL+1]; for(;;){ int n=get(s,*m,fds,D_MAXL+1); if(n<0)break; if(m->type==D_ALLOC)alloc(s,*m); else if(m->type==D_PLAIN)plain(s,*m); else if(m->type==D_POWER){ if(m->n&&!off)let_go(__atomic_exchange_n(&slept,hold(),__ATOMIC_ACQ_REL)); off=m->n!=0; LOG("HarmonyOS' screen: %s",off?"off":"on"); } else if(m->type==D_LIGHT)lit((int)m->n); else if(m->type==D_AUDIO||m->type==D_MIC){ sound_end(snd); snd=sound(s,*m); } else if(m->type==D_CAMERA){ static void(*go)(int); if(!go)if(void*l=dlopen("libcam.so",2))go=(void(*)(int))dlsym(l,"cam_serve"); for(int i=0;i<n;i++)close(fds[i]); if(go)go(s); break; } else if(m->type==D_VIBRATOR){ for(int i=0;i<n;i++)close(fds[i]); vib_serve(s); break; } else if(m->type==D_SENSOR){ for(int i=0;i<n;i++)close(fds[i]); sen_serve(s); break; } else if(m->type==D_WIFI){ for(int i=0;i<n;i++)close(fds[i]); wifi_serve(s); break; } else if(m->type==D_VIDEO){ video(s,*m,n?fds[0]:-1); for(int i=0;i<n;i++)close(fds[i]); break; } else if(m->type==D_FREE)buf_drop(m->seq,0,true); else if(m->type==D_SHOW){ show(*m,fds,n); continue; } else if(m->type==D_DISPLAY){ while(!W)usleep(20000); m->type=D_HELLO; m->w=W; m->h=H; m->hz=HZ; m->dpi=DPI; put(s,*m,D_HEAD,-1); quick(); cl.lock(); comp=s; cl.unlock(); LOG("display driver connected: %dx%d %d Hz",W,H,HZ); } for(int i=0;i<n;i++)close(fds[i]); }
-  cl.lock(); if(comp==s)comp=-1; cl.unlock(); sound_end(snd); close(s); delete m; return nullptr; }
+static void*serve(void*p){ int s=(int)(long)p; DMsg*m=new DMsg; Snd*snd=nullptr; DisplayLink link={}; int fds[D_MAXL+1];
+  for(;;){ size_t bytes; int n=get(s,*m,fds,D_MAXL+1,bytes); if(n<0)break;
+    if(m->type==D_SHOW){ show(link,*m,bytes,fds,n); continue; }
+    if(m->type==D_DISPLAY){
+      close_fences(fds,n); if(link.epoch||n||bytes!=D_HEAD)break;
+      const bool sync=m->n==D_DISPLAY_SYNC_RELEASE;
+      const u64 start=sync?mono():0;
+      while(!W){ if(sync){ u64 t=mono(); if(!start||!t||t-start>=4000000000ull)break; } usleep(20000); }
+      if(!W)break;
+      m->type=D_HELLO; m->n=sync?D_DISPLAY_SYNC_RELEASE:0; m->w=W; m->h=H; m->hz=HZ; m->dpi=DPI; if(!put(s,*m,D_HEAD,-1))break;
+      quick(); link=display_open(s,sync); LOG("display driver connected: %dx%d %d Hz%s",W,H,HZ,sync?" (Virtio synchronous release)":""); continue;
+    }
+    if(m->type==D_ALLOC)alloc(s,*m); else if(m->type==D_PLAIN)plain(s,*m); else if(m->type==D_POWER){ if(m->n&&!off)let_go(__atomic_exchange_n(&slept,hold(),__ATOMIC_ACQ_REL)); off=m->n!=0; LOG("HarmonyOS' screen: %s",off?"off":"on"); } else if(m->type==D_LIGHT)lit((int)m->n); else if(m->type==D_AUDIO||m->type==D_MIC){ sound_end(snd); snd=sound(s,*m); } else if(m->type==D_CAMERA){ static void(*go)(int); if(!go)if(void*l=dlopen("libcam.so",2))go=(void(*)(int))dlsym(l,"cam_serve"); close_fences(fds,n); if(go)go(s); break; } else if(m->type==D_VIBRATOR){ close_fences(fds,n); vib_serve(s); break; } else if(m->type==D_SENSOR){ close_fences(fds,n); sen_serve(s); break; } else if(m->type==D_WIFI){ close_fences(fds,n); wifi_serve(s); break; } else if(m->type==D_VIDEO){ video(s,*m,n?fds[0]:-1); close_fences(fds,n); break; } else if(m->type==D_FREE)buf_drop(m->seq,0,true);
+    close_fences(fds,n);
+  }
+  cl.lock(); if(active(link))comp=-1; cl.unlock(); sound_end(snd); close(s); delete m; return nullptr; }
 static void*door(void*p){ int l=(int)(long)p; for(;;){ int s=accept4(l,nullptr,nullptr,02000000); if(s<0){ usleep(10000); continue; } u32 who[3]={0,~0u,0},n=12; getsockopt(s,1,17,who,&n); long t; if(who[1]!=getuid()||pthread_create(&t,nullptr,serve,(void*)(long)s))close(s); } return nullptr; }
 // the address: the one the runtime makes of MSHDISP (runtime/sys.cc, sun()), with the number of this run of HarmonyOS in it
 J int Java_moe_n4tsu_ash_Main_listen(void*,void*,long magic){ static int l=-1; static bool on; int old=l; l=socket(1,5|02000000,0); struct{ unsigned short fam; char p[108]; }a; memset(&a,0,sizeof a); a.fam=1; a.p[1]='m'; for(int i=0;i<8;i++)a.p[2+i]="0123456789abcdef"[(u64)magic>>(60-4*i)&15]; size_t k=strlen(MSHDISP); memcpy(a.p+10,MSHDISP,k); if(bind(l,&a,(u32)(2+10+k))||listen(l,64)){ int e=*__errno(); LOG("listen: %d",e); return e; } (void)old; long t; pthread_create(&t,nullptr,door,(void*)(long)l); if(!on){ on=true; pthread_create(&t,nullptr,beats,nullptr); } return 0; }
@@ -229,13 +345,14 @@ J void Java_moe_n4tsu_ash_Main_surface(void*env,void*,void*surface,int w,int h,i
     LOG("surface refit %dx%d %d Hz, panel %dx%d rotation %d",w,h,hz,W,H,rotation);
     sl.unlock(); return;
   }
-  visible=false; if(root){ Tx*t=ASurfaceTransaction_create(); ASurfaceTransaction_reparent(t,root,nullptr); ASurfaceTransaction_apply(t); ASurfaceTransaction_delete(t); for(int i=0;i<D_MAXL;i++){ if(sc[i])ASurfaceControl_release(sc[i]); sc[i]=nullptr; if(onsc[i])buf_drop(onsc[i],1,false); onsc[i]=0; shown[i]=false; over[i]=0; } ASurfaceControl_release(root); root=nullptr; }
+  const auto link=display_link(); visible=false;
+  if(root&&!detach_root(link)){ if(n)ANativeWindow_release(n); if(link.sync){ cl.lock(); if(active(link))display_fail(0,"could not detach displayed buffers"); cl.unlock(); } sl.unlock(); return; }
   if(cur_win){ ANativeWindow_release(cur_win); cur_win=nullptr; }
   if(n){
     root=ASurfaceControl_createFromWindow(n,"msh"); if(root)for(auto&s:sc)s=ASurfaceControl_create(root,"msh layer");
     if(root)cur_win=n; else ANativeWindow_release(n);
     if(!W){ W=panelW; H=panelH; HZ=hz; DPI=dpi; }
-    viewport.fit(W,H,w,h,rotation); pace=hz; visible=root!=nullptr; if(root)again();
+    viewport.fit(W,H,w,h,rotation); pace=hz; visible=root!=nullptr; if(root&&!link.sync)again();
     LOG("surface %dx%d %d Hz, panel %dx%d rotation %d",w,h,hz,W,H,rotation);
   }
   sl.unlock();

@@ -19,7 +19,7 @@ if [ "$MODE" = venus ]; then
   [ "$(git -C "$protocol" rev-parse HEAD)" = ca19b6358d7cc491bc3e4de76f04c6700876a8fa ] || { echo "unexpected Venus protocol revision in $protocol" >&2; exit 1; }
   drm=$W/libdrm-venus
   if [ ! -d "$drm" ]; then git clone -q --depth 1 --branch libdrm-2.4.125 https://gitlab.freedesktop.org/mesa/libdrm.git "$drm"; fi
-  [ "$(git -C "$drm" rev-parse HEAD)" = d93237133895dd77d9786ab7f1277455619f1d46 ] || { echo "unexpected libdrm revision in $drm" >&2; exit 1; }
+  [ "$(git -C "$drm" rev-parse HEAD)" = 76a1e97a9a7c29fa3035bb370d654791bdc23d90 ] || { echo "unexpected libdrm revision in $drm" >&2; exit 1; }
   if [ ! -f "$PKGDIR/libdrm.pc" ]; then
     meson setup "$W/drmout-venus" "$drm" --cross-file "$W/cross.ini" --prefix="$W/drm-venus" --libdir=lib -Dbuildtype=release -Ddefault_library=static -Dintel=disabled -Dradeon=disabled -Damdgpu=disabled -Dnouveau=disabled -Dvmwgfx=disabled -Domap=disabled -Dexynos=disabled -Dfreedreno=disabled -Dtegra=disabled -Dvc4=disabled -Detnaviv=disabled -Dcairo-tests=disabled -Dman-pages=disabled -Dvalgrind=disabled -Dtests=false -Dudev=false > "$W/drm-venus-setup.log" 2>&1 || { tail -20 "$W/drm-venus-setup.log"; exit 1; }
     ninja -C "$W/drmout-venus" install > "$W/drm-venus-link.log" 2>&1 || { grep -E 'error|FAILED' "$W/drm-venus-link.log" | head; tail -20 "$W/drm-venus-link.log"; exit 1; }

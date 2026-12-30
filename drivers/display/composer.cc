@@ -3,6 +3,7 @@
 // (rotated layers) goes back to render_service for GPU composition.
 #include "link.h"
 #include "ohos.h"
+#include "virtio.h"
 enum { OK=0, FAIL=-1, BAD=-3, UNSUPPORTED=-5 }; enum { CLIENT=0, DEVICE=1 };
 #define LOG(l,...) HiLogPrint(3,l,0xD001400,"mshdisp",__VA_ARGS__)
 struct Rect { int x,y,w,h; };
@@ -13,6 +14,19 @@ enum { MAXL=12 }; struct Frame { NB nb; int fence; u64 seq; u32 n; PL l[MAXL]; i
 typedef void(*vblank_t)(u32,u64,void*); typedef void(*hot_t)(u32,bool,void*); typedef void(*mode_t_)(u32,u64,void*);
 static int SW=3120,SH=2080,HZ=60,DPI=264; static pthread_mutex_t M=PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t CV=PTHREAD_COND_INITIALIZER; static bool started;
 static Layer L[65]; static NB fb; static int fbfence=-1; static bool hasfb,use_layer; static u32 shown,nstack,stack[MAXL]; static u32 power=0,light=255; static Frame Qf[16]; static u32 qh,qt; static vblank_t vb; static void*vbd; static bool vson; static u32 vseq; static u64 frames;
+// Virtio has no KGSL/Kbase fence source. Submit one frame, then wait for the Android release under M.
+static bool sync_release,sync_failed; static u64 sync_done;
+static void fail_release(const char*why){
+  if(sync_failed)return;
+  sync_failed=true; LOG(6,"Virtio display release: %{public}s",why); shutdown(X.s,SHUT_RDWR); pthread_cond_broadcast(&CV);
+}
+static bool wait_release(u64 seq){
+  if(sync_failed)return false;
+  if(sync_done>=seq)return true;
+  timespec until; if(clock_gettime(CLOCK_REALTIME,&until)){ fail_release("cannot get wait deadline"); return false; } until.tv_sec+=6;
+  while(!sync_failed&&sync_done<seq)if(pthread_cond_timedwait(&CV,&M,&until)&&sync_done<seq){ fail_release("timed out waiting for Android"); break; }
+  return !sync_failed;
+}
 // The service copies every fence it gets from here into its answer and leaves the original open: two a frame, so after 16384 frames the process had no
 // file numbers left, no frame could be committed and the screen flickered between old buffers. So the fences are closed here, 16 frames after they were
 // handed out, and only if the number still is that very fence (the kernel names it "...-SEQ").
@@ -27,16 +41,56 @@ static int hand(u64 seq){ reap();
   int fd=seq_fd(seq); if(fd<0)return fd;
   fcntl(fd,10,mark(seq));
   given[gh++&255]={fd,seq,frames}; return fd; } // M is held
-// The Android app shows the buffers themselves; the fences of the drawings go with them, nobody waits here. Its answers: a beat for every refresh and the number of the latest frame on the screen.
-static u64 vsync_last;
+// The Android app shows the buffers themselves; the acquire fences travel with them. Its answers include the Android release and a beat for every refresh.
+static u64 vsync_last,sync_vsync;
 static void put(DMsg&m,const PL&p,int fence,int*fds,int&nf){ DLayer&d=m.l[m.n++]; memset(&d,0,sizeof d); d.ino=p.nb.off; memcpy(d.dst,p.dst,16); memcpy(d.crop,p.crop,16); d.alpha=(float)p.alpha/255; d.fmt=p.nb.fmt; d.flags=p.flags|(p.blend==0||p.nb.fmt==11||p.nb.fmt==3?2:0); d.color=p.color; d.fence=-1; if(fence>=0){ d.fence=nf; fds[nf++]=fence; } }
-static void*show(void*){ pthread_mutex_lock(&M); for(;;){ while(qh==qt)pthread_cond_wait(&CV,&M); Frame f=Qf[qt&15]; pthread_mutex_unlock(&M); DMsg m; memset(&m,0,D_HEAD); m.type=D_SHOW; m.seq=f.seq; int fds[D_MAXL+1],nf=0;
+static void*show(void*){ pthread_mutex_lock(&M); for(;;){ while(qh==qt&&!sync_failed)pthread_cond_wait(&CV,&M); if(qh==qt){ pthread_mutex_unlock(&M); return nullptr; } Frame f=Qf[qt&15]; bool send=!sync_failed; pthread_mutex_unlock(&M); DMsg m; memset(&m,0,D_HEAD); m.type=D_SHOW; m.seq=f.seq; int fds[D_MAXL+1],nf=0;
   if(f.n)for(u32 i=0;i<f.n;i++){ put(m,f.l[i],f.fences[i],fds,nf); m.l[m.n-1].over=f.over[i]; } else { PL p; memset(&p,0,sizeof p); p.nb=f.nb; p.dst[2]=SW; p.dst[3]=SH; p.crop[2]=(int)f.nb.w; p.crop[3]=(int)f.nb.h; p.alpha=255; p.flags=2; put(m,p,f.fence,fds,nf); m.l[0].over=f.over[0]; }
-  if(!d_send(X.s,m,D_HEAD+m.n*sizeof(DLayer),fds,nf))seq_done(f.seq); for(int i=0;i<nf;i++)close(fds[i]); pthread_mutex_lock(&M); qt++; pthread_cond_broadcast(&CV); } return nullptr; }
+  bool sent=send&&d_send(X.s,m,D_HEAD+m.n*sizeof(DLayer),fds,nf); if(!sent&&!sync_release)seq_done(f.seq); for(int i=0;i<nf;i++)close(fds[i]); pthread_mutex_lock(&M); qt++; if(!sent&&sync_release)fail_release("could not send frame to Android"); pthread_cond_broadcast(&CV); } }
 static void tick(u64 t){ pthread_mutex_lock(&M); vsync_last=now(); auto f=vson?vb:nullptr; auto d=vbd; u32 s=++vseq; pthread_mutex_unlock(&M); if(f)f(s,t,d); }
-static void*answers(void*){ DMsg m; while(d_recv(X.s,m,nullptr)){ if(m.type==D_VSYNC)tick(m.seq); else if(m.type==D_DONE)seq_done(m.seq); } LOG(6,"the app is gone"); for(;;){ seq_done(X.submits); usleep(100000); } return nullptr; }
-static void*beat(void*){ for(;;){ usleep(50000); if(now()-vsync_last>200000000ull)tick(now()); } return nullptr; } // nothing on the screen: slowly on
-static int start(){ pthread_mutex_lock(&M); for(int i=0;!started&&i<50;i++){ if(!up()||!fences()){ usleep(100000); continue; } DMsg m; memset(&m,0,D_HEAD); m.type=D_DISPLAY; if(!d_send(X.s,m,D_HEAD,nullptr,0)||!d_recv(X.s,m,nullptr)||m.type!=D_HELLO)break; SW=m.w; SH=m.h; HZ=m.hz; DPI=m.dpi; started=true; pthread_t t; pthread_create(&t,0,show,0); pthread_create(&t,0,answers,0); pthread_create(&t,0,beat,0); LOG(4,"display %{public}dx%{public}d at %{public}d Hz",SW,SH,HZ); } bool r=started; pthread_mutex_unlock(&M); if(!r)LOG(6,"no display: socket %{public}d, fences %{public}u",X.s,X.tl); return r?OK:FAIL; }
+static void*answers(void*){ DMsg m; while(d_recv(X.s,m,nullptr)){
+  if(!sync_release){ if(m.type==D_VSYNC)tick(m.seq); else if(m.type==D_DONE)seq_done(m.seq); continue; }
+  pthread_mutex_lock(&M);
+  if(m.type==D_VSYNC){ sync_vsync=m.seq; pthread_cond_broadcast(&CV); }
+  else if(m.type==D_RELEASE_FAILED)fail_release("Android did not release the previous buffers");
+  else if(m.type==D_DONE&&m.seq>sync_done){
+    if(m.seq==X.submits&&m.seq==sync_done+1&&!sync_failed){ sync_done=m.seq; pthread_cond_broadcast(&CV); }
+    else fail_release("unexpected frame acknowledgement from Android");
+  }
+  pthread_mutex_unlock(&M);
+} if(sync_release){ pthread_mutex_lock(&M); fail_release("Android display disconnected"); pthread_mutex_unlock(&M); return nullptr; } LOG(6,"the app is gone"); for(;;){ seq_done(X.submits); usleep(100000); } }
+static void*beat(void*){
+  if(!sync_release)for(;;){ usleep(50000); if(now()-vsync_last>200000000ull)tick(now()); }
+  // A vblank callback can wait for a commit. Keep it off the thread that receives release acknowledgements.
+  pthread_mutex_lock(&M);
+  while(!sync_failed){
+    if(!sync_vsync){ timespec at; if(clock_gettime(CLOCK_REALTIME,&at)){ fail_release("cannot get vblank deadline"); break; } at.tv_nsec+=50000000; if(at.tv_nsec>=1000000000){ at.tv_nsec-=1000000000; at.tv_sec++; } pthread_cond_timedwait(&CV,&M,&at); }
+    if(sync_failed)break;
+    u64 t=sync_vsync; sync_vsync=0; if(!t&&now()-vsync_last>200000000ull)t=now();
+    if(t){ pthread_mutex_unlock(&M); tick(t); pthread_mutex_lock(&M); }
+  }
+  pthread_mutex_unlock(&M); return nullptr;
+}
+static bool launch(void*(*fn)(void*)){ pthread_t t; if(pthread_create(&t,nullptr,fn,nullptr))return false; pthread_detach(t); return true; }
+static bool register_display(bool sync){ // M is held
+  DMsg m={}; m.type=D_DISPLAY; m.n=sync?D_DISPLAY_SYNC_RELEASE:0;
+  if(!d_send(X.s,m,D_HEAD,nullptr,0))return false;
+  if(sync){ pollfd p={X.s,POLLIN,0}; if(poll(&p,1,6000)!=1||!(p.revents&POLLIN)){ LOG(6,"Virtio display registration did not answer"); shutdown(X.s,SHUT_RDWR); return false; } }
+  if(!d_recv(X.s,m,nullptr)||m.type!=D_HELLO)return false;
+  if(sync&&m.n!=D_DISPLAY_SYNC_RELEASE){ LOG(6,"Android did not negotiate Virtio display release"); shutdown(X.s,SHUT_RDWR); return false; }
+  SW=m.w; SH=m.h; HZ=m.hz; DPI=m.dpi; sync_release=sync; started=true;
+  if(sync){ if(!launch(show)||!launch(answers)||!launch(beat)){ fail_release("cannot start display workers"); return false; } }
+  else { launch(show); launch(answers); launch(beat); }
+  LOG(4,"display %{public}dx%{public}d at %{public}d Hz%{public}s",SW,SH,HZ,sync?" (Virtio synchronous release)":"");
+  return true;
+}
+static int start(){ pthread_mutex_lock(&M); for(int i=0;!started&&i<50;i++){
+  if(!up()){ usleep(100000); continue; }
+  if(fences())register_display(false);
+  else if(virtio_render_node()&&!access(venus_icd,R_OK))register_display(true);
+  else { usleep(100000); continue; }
+  break;
+} bool r=started&&!sync_failed; pthread_mutex_unlock(&M); if(!r)LOG(6,"no display: socket %{public}d, fences %{public}u",X.s,X.tl); return r?OK:FAIL; }
 #define DEV if(dev)return BAD
 #define LAY(i) if(dev||!(i)||(i)>64||!L[i].used)return BAD; Layer&l=L[i]
 struct Guard { Guard(){ pthread_mutex_lock(&M); } ~Guard(){ pthread_mutex_unlock(&M); } };
@@ -83,10 +137,11 @@ EXPORT int PrepareDisplayLayers(u32 dev,bool&flush){ DEV; Guard g; nstack=0; boo
   if(!nstack)ok=false; if(!ok)nstack=0; static u64 sig; u64 h=ok; for(u32 i=1;i<=64;i++)if(L[i].used){ Layer&l=L[i]; h=h*1000003+(u64)(l.type*64+l.has*32+l.tr)*131+l.nb.fmt+l.z*977+(u64)l.dst.w*7+(u64)l.dst.h; } if(h!=sig){ sig=h; static int said; if(said++<60)for(u32 i=1;i<=64;i++)if(L[i].used){ Layer&l=L[i]; LOG(5,"%{public}s layer %{public}u z %{public}u type %{public}d fmt %{public}u buf %{public}ux%{public}u at %{public}d,%{public}d %{public}dx%{public}d crop %{public}dx%{public}d turn %{public}d alpha %{public}u blend %{public}u has %{public}d",ok?"mac":"guest",i,l.z,l.type,l.nb.fmt,l.nb.w,l.nb.h,l.dst.x,l.dst.y,l.dst.w,l.dst.h,l.crop.w,l.crop.h,l.tr,l.alpha,l.blend,l.has); } }
   use_layer=ok; shown=0; if(ok&&nstack==1){ Layer&l=L[stack[0]]; if(l.type!=7&&!l.tr&&full(l)&&l.alpha==255&&(l.nb.fmt<24||l.nb.fmt==34||l.nb.fmt==39)){ shown=stack[0]; nstack=0; } } for(u32 i=1;i<=64;i++)L[i].wanted_client=L[i].used&&!ok&&L[i].type!=CLIENT; flush=!ok; return OK; }
 EXPORT int GetDisplayCompChange(u32 dev,Vec<u32>&ids,Vec<int>&types){ DEV; Guard g; u32 n=0; for(u32 i=1;i<=64;i++)n+=L[i].wanted_client; ids.resize(n); types.resize(n); n=0; for(u32 i=1;i<=64;i++)if(L[i].wanted_client){ ids.b[n]=i; types.b[n++]=CLIENT; } return OK; }
-EXPORT int Commit(u32 dev,int&fence){ DEV; fence=-1; pthread_mutex_lock(&M); Frame f={}; f.fence=-1; if(use_layer&&nstack){ for(u32 i=0;i<nstack;i++){ Layer&l=L[stack[i]]; PL&p=f.l[f.n]; if(!l.used)continue; p.nb=l.nb; p.dst[0]=l.dst.x; p.dst[1]=l.dst.y; p.dst[2]=l.dst.w; p.dst[3]=l.dst.h; p.crop[0]=l.crop.x; p.crop[1]=l.crop.y; p.crop[2]=l.crop.w?l.crop.w:(int)l.nb.w; p.crop[3]=l.crop.h?l.crop.h:(int)l.nb.h; p.alpha=l.alpha; p.blend=l.blend; p.flags=(l.type==7)|((u32)l.tr&3)<<2; p.color=l.color; f.over[f.n]=l.over; f.fences[f.n++]=l.fence; l.fence=-1; } if(f.n)f.nb=f.l[0].nb; else { pthread_mutex_unlock(&M); return OK; } }
+EXPORT int Commit(u32 dev,int&fence){ DEV; fence=-1; pthread_mutex_lock(&M); if(sync_release&&!wait_release(X.submits)){ pthread_mutex_unlock(&M); return FAIL; } Frame f={}; f.fence=-1; if(use_layer&&nstack){ for(u32 i=0;i<nstack;i++){ Layer&l=L[stack[i]]; PL&p=f.l[f.n]; if(!l.used)continue; p.nb=l.nb; p.dst[0]=l.dst.x; p.dst[1]=l.dst.y; p.dst[2]=l.dst.w; p.dst[3]=l.dst.h; p.crop[0]=l.crop.x; p.crop[1]=l.crop.y; p.crop[2]=l.crop.w?l.crop.w:(int)l.nb.w; p.crop[3]=l.crop.h?l.crop.h:(int)l.nb.h; p.alpha=l.alpha; p.blend=l.blend; p.flags=(l.type==7)|((u32)l.tr&3)<<2; p.color=l.color; f.over[f.n]=l.over; f.fences[f.n++]=l.fence; l.fence=-1; } if(f.n)f.nb=f.l[0].nb; else { pthread_mutex_unlock(&M); return OK; } }
   else if(use_layer&&shown&&L[shown].used&&L[shown].has){ f.nb=L[shown].nb; f.over[0]=L[shown].over; f.fence=L[shown].fence; L[shown].fence=-1; } else if(hasfb){ f.nb=fb; for(u32 i=1;i<=64;i++)if(L[i].used&&L[i].over>f.over[0])f.over[0]=L[i].over; f.fence=fbfence; fbfence=-1; } else { pthread_mutex_unlock(&M); return OK; }
-  while(qh-qt==16)pthread_cond_wait(&CV,&M); f.seq=++X.submits; Qf[qh++&15]=f; if(!frames++)LOG(5,"first frame %{public}ux%{public}u format %{public}u",f.nb.w,f.nb.h,f.nb.fmt); pthread_cond_broadcast(&CV); fence=hand(f.seq); pthread_mutex_unlock(&M); return OK; }
+  while(qh-qt==16)pthread_cond_wait(&CV,&M); f.seq=++X.submits; Qf[qh++&15]=f; if(!frames++)LOG(5,"first frame %{public}ux%{public}u format %{public}u",f.nb.w,f.nb.h,f.nb.fmt); pthread_cond_broadcast(&CV);
+  int r=OK; if(sync_release){ if(!wait_release(f.seq))r=FAIL; } else fence=hand(f.seq); pthread_mutex_unlock(&M); return r; }
 // the buffer shown before is free once the frame of the latest commit is on the screen
-EXPORT int GetDisplayReleaseFence(u32 dev,Vec<u32>&ids,Vec<int>&fds){ DEV; pthread_mutex_lock(&M); u32 n=0,k[64]; for(u32 i=1;i<=64;i++)if(L[i].used&&L[i].has)k[n++]=i; u64 s=X.submits; ids.resize(n); fds.resize(n); for(u32 i=0;i<n;i++){ ids.b[i]=k[i]; fds.b[i]=hand(s); } pthread_mutex_unlock(&M); return OK; }
+EXPORT int GetDisplayReleaseFence(u32 dev,Vec<u32>&ids,Vec<int>&fds){ DEV; pthread_mutex_lock(&M); u64 s=X.submits; if(sync_release&&!wait_release(s)){ pthread_mutex_unlock(&M); return FAIL; } u32 n=0,k[64]; for(u32 i=1;i<=64;i++)if(L[i].used&&L[i].has)k[n++]=i; ids.resize(n); fds.resize(n); for(u32 i=0;i<n;i++){ ids.b[i]=k[i]; fds.b[i]=sync_release?-1:hand(s); } pthread_mutex_unlock(&M); return OK; }
 #define NOPE(n) EXPORT int n(...){ return UNSUPPORTED; }
 NOPE(CreateVirtualDisplay) NOPE(DestroyVirtualDisplay) NOPE(SetVirtualDisplayBuffer) NOPE(FastPresent) NOPE(GetDisplayIdentificationData) NOPE(GetDisplayVCPFeature) NOPE(SetDisplayVCPFeature) NOPE(GetHardwareCursorStats) NOPE(EnableHardwareCursorStats) NOPE(UpdateHardwareCursor) NOPE(SetTunnelLayerBuffer) NOPE(SetTunnelLayerId) NOPE(SetTunnelLayerPosition) NOPE(SetTunnelLayerProperty) NOPE(CommitTunnelLayer) NOPE(SetDisplayOverlayResolution) NOPE(GetLayerColor) NOPE(GetLayerAlpha) NOPE(GetLayerSize) NOPE(GetLayerColorKey) NOPE(GetLayerPalette) NOPE(GetLayerCompression) NOPE(SetLayerReadback) NOPE(InvokeLayerCmd) NOPE(GetDumpInfo) NOPE(UpdateConfig)

@@ -5,10 +5,15 @@
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
 #include <jni.h>
+#include <drm/drm.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/system_properties.h>
 #include <sys/uio.h>
 #include <unistd.h>
 #include <vulkan/vulkan.h>
@@ -28,6 +33,20 @@ extern "C" JNIEXPORT jint JNICALL Java_moe_n4tsu_ash_Gpu_hint(JNIEnv*,jclass){ E
   EGLSurface s=eglCreatePbufferSurface(d,c,size); EGLContext x=eglCreateContext(d,c,EGL_NO_CONTEXT,two); int r=-1;
   if(s&&x&&eglMakeCurrent(d,s,s,x)){ const char*g=(const char*)glGetString(GL_RENDERER); if(g&&strstr(g,"Adreno")&&strstr(g,"740")){ glClearColor(1,0,0,1); glClear(GL_COLOR_BUFFER_BIT); u32 p; glReadPixels(0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,&p); r=written(); } eglMakeCurrent(d,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT); }
   if(x)eglDestroyContext(d,x); if(s)eglDestroySurface(d,s); eglReleaseThread(); return r; }
+
+extern "C" JNIEXPORT jstring JNICALL Java_moe_n4tsu_ash_Gpu_vulkanHardware(JNIEnv* env,jclass){ char name[PROP_VALUE_MAX]={}; __system_property_get("ro.hardware.vulkan",name); return env->NewStringUTF(name); }
+
+// Probe from the app's SELinux domain, which need not have the same access as adb shell.
+extern "C" JNIEXPORT jstring JNICALL Java_moe_n4tsu_ash_Gpu_virtioRenderNode(JNIEnv* env,jclass){
+  const char*path="/dev/dri/renderD128"; char error[192]; int fd=open(path,O_RDWR|O_CLOEXEC);
+  if(fd<0){ snprintf(error,sizeof error,"open %s: %s",path,strerror(errno)); return env->NewStringUTF(error); }
+  char name[64]={}; drm_version version={}; version.name=name; version.name_len=sizeof name-1;
+  int r=ioctl(fd,DRM_IOCTL_VERSION,&version),e=errno; close(fd);
+  if(r<0)snprintf(error,sizeof error,"DRM_IOCTL_VERSION on %s: %s",path,strerror(e));
+  else if(strcmp(name,"virtio_gpu"))snprintf(error,sizeof error,"%s: DRM driver %s is not virtio_gpu",path,name[0]?name:"(unknown)");
+  else error[0]=0;
+  return env->NewStringUTF(error);
+}
 
 // This reports Android's loader capabilities only; it does not test the HarmonyOS dma-buf bridge.
 static bool has_extension(const VkExtensionProperties* props, u32 count, const char* name){ for(u32 i=0;i<count;i++)if(!strcmp(props[i].extensionName,name))return true; return false; }

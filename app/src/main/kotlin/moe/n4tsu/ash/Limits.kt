@@ -4,6 +4,10 @@ import android.content.*
 import android.net.Uri
 import android.os.*
 import android.provider.Settings
+import droidmony.GpuStartBlock
+import droidmony.GpuSupport
+import droidmony.Graphics
+import java.io.File
 
 /** What Android does to an app that runs a whole system: it puts it to sleep to save the battery, and ends its processes when they are many. An app may lift neither limit itself; here is how both stand, and the shortest way to the place where the user does. */
 object Limits {
@@ -42,10 +46,25 @@ object Limits {
         xiaomi -> Intent("miui.intent.action.OP_AUTO_START").setPackage("com.miui.securitycenter"); else -> null }?.takeIf { it.resolveActivity(c.packageManager) != null }
     fun openMaker(c: Context) { maker(c)?.let { open(c, it, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, me(c))) } }
 
-    /** Android's Virtio GPU is visible, but Droidmony has no HarmonyOS-compatible Virtio renderer yet. */
-    val gpuSupport by lazy { droidmony.Graphics.support(java.io.File("/dev/mali0").exists(), Build.SOC_MANUFACTURER.let { it.equals("QTI", true) || it.equals("Qualcomm", true) } || java.io.File("/dev/kgsl-3d0").exists(), property("ro.hardware.vulkan").equals("virtio", true) && java.io.File("/dev/dri/renderD128").exists()) }
-    val gpu get() = gpuSupport == droidmony.GpuSupport.NATIVE
-    val virtioGpu get() = gpuSupport == droidmony.GpuSupport.VIRTIO_EXPERIMENTAL
+    val gpuSupport by lazy {
+        val mali = File("/dev/mali0").exists()
+        val adreno = Build.SOC_MANUFACTURER.let { it.equals("QTI", true) || it.equals("Qualcomm", true) } || File("/dev/kgsl-3d0").exists()
+        Graphics.support(mali, adreno, !mali && !adreno && Gpu.virtio.detected)
+    }
+    val virtioGpu get() = gpuSupport == GpuSupport.VIRTIO_EXPERIMENTAL
+
+    /** Check the actual container overlay, after Installer.before has brought it up to date. */
+    fun gpuProblem(root: File): String? {
+        val problem = if (virtioGpu) Gpu.virtio.problem else null
+        val venus = virtioGpu && File(root, Graphics.VENUS_DRIVER).let { it.isFile && it.length() > 0 }
+        return when (Graphics.startBlock(gpuSupport, problem == null, venus)) {
+            GpuStartBlock.NO_GPU -> "/dev/kgsl-3d0, /dev/mali0: no such device (${Build.SOC_MANUFACTURER} ${Build.SOC_MODEL})"
+            GpuStartBlock.VIRTIO_NODE -> problem
+            GpuStartBlock.NO_VENUS -> "Virtio GPU detected, but no Venus driver was installed at /${Graphics.VENUS_DRIVER}"
+            null -> null
+        }
+    }
+
     val kernel: String = android.system.Os.uname().release
     /** Linux 4.19: the runtime puts programs at fixed places with MAP_FIXED_NOREPLACE (4.17), and learns of a dead process by pidfd_open, which Qualcomm's 4.19 has. */
     val kernelGood = kernel.split('.', '-').mapNotNull { it.toIntOrNull() }.let { it.size > 1 && (it[0] > 4 || it[0] == 4 && it[1] >= 19) }

@@ -4,6 +4,23 @@ package moe.n4tsu.ash
 object Gpu {
     @JvmStatic private external fun hint(): Int
     @JvmStatic private external fun probe(): String
+    @JvmStatic private external fun vulkanHardware(): String
+    @JvmStatic private external fun virtioRenderNode(): String
+
+    internal data class Virtio(val detected: Boolean, val problem: String?)
+    internal val virtio by lazy {
+        try {
+            System.loadLibrary("gpu")
+            val hardware = vulkanHardware()
+            val problem = virtioRenderNode().ifEmpty { null }
+            android.util.Log.i("msh", "Android Vulkan HAL: ${hardware.ifEmpty { "unknown" }}; ${problem ?: "/dev/dri/renderD128 opened as virtio_gpu"}")
+            Virtio(hardware.equals("virtio", true) || problem == null, problem)
+        } catch (e: LinkageError) {
+            android.util.Log.w("msh", "Virtio render node probe", e)
+            Virtio(false, "Virtio render node probe failed: ${e.message}")
+        }
+    }
+
     @JvmStatic fun environment(): Map<String, String> = try {
         System.loadLibrary("gpu")
         android.util.Log.i("msh", "Android Vulkan probe: ${probe()}")

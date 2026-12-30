@@ -11,6 +11,10 @@ on:
       cache:
         type: string
         default: "yes"
+      venus:
+        description: "yes: build and package the experimental Virtio Venus driver"
+        type: string
+        default: "no"
     outputs:
       sha256:
         value: ${{ jobs.app.outputs.sha256 }}
@@ -45,6 +49,8 @@ jobs:
     if: needs.rules.outputs.only_texts != 'yes'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      BUILD_VENUS: ${{ inputs.venus || 'yes' }}
     outputs:
       sha256: ${{ steps.app.outputs.sha256 }}
     steps:
@@ -59,10 +65,20 @@ jobs:
       - uses: ./.github/actions/parts
         with:
           cache: ${{ inputs.cache }}
+          venus: ${{ inputs.venus || 'yes' }}
+      - name: Virtio display protocol
+        run: sh tests/display-sync.sh
       - name: App and tests
         id: app
+        shell: bash
         run: |
+          if [ "$BUILD_VENUS" = yes ]; then test -s build/vulkan.venus.so; fi
           sh build.sh
+          if [ "$BUILD_VENUS" = yes ]; then
+            driver=$(sha256sum build/vulkan.venus.so)
+            packed=$(unzip -p build/droidmony.apk assets/msh.bin | tar -xzOf - root/vendor/lib64/passthrough/vulkan.venus.so | sha256sum)
+            if [ "${driver%% *}" != "${packed%% *}" ]; then echo "Incorrect Venus driver in the APK" >&2; exit 1; fi
+          fi
           echo "sha256=$(sha256sum build/droidmony.apk | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - name: Licences of the libraries
         run: sh tools/licenses.sh

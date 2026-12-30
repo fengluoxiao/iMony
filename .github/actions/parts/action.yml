@@ -4,6 +4,9 @@ inputs:
   cache:
     description: "no: build everything anew, as a release does. Otherwise what was built from the same sources before is taken"
     default: "yes"
+  venus:
+    description: "yes: build the experimental Virtio Venus driver"
+    default: "no"
   only:
     description: "mali: nothing but the driver for Mali"
     default: ""
@@ -42,6 +45,12 @@ runs:
           build/vulkan.tu.so
           build/gles
         key: mesa-${{ runner.os }}-${{ hashFiles('drivers/mesa/**', 'tools/sysroot.sh') }}
+    - name: Kept driver for Virtio
+      if: inputs.cache != 'no' && inputs.only == '' && inputs.venus == 'yes'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: build/vulkan.venus.so
+        key: venus-${{ runner.os }}-${{ hashFiles('drivers/mesa/**', 'tools/sysroot.sh') }}
     - name: Kept driver for Mali
       if: inputs.cache != 'no'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -64,11 +73,18 @@ runs:
     - name: Mesa
       if: ${{ !cancelled() && inputs.only == '' }} # the others are tried too: one run shows all that is broken
       shell: bash
+      env:
+        BUILD_VENUS: ${{ inputs.venus }}
       run: |
-        [ ! -e build/gles/libEGL_impl.so ] || exit 0
+        classic=no; venus=no
+        if [ ! -s build/vulkan.tu.so ] || [ ! -s build/gles/libEGL_impl.so ]; then classic=yes; fi
+        if [ "$BUILD_VENUS" = yes ] && [ ! -s build/vulkan.venus.so ]; then venus=yes; fi
+        if [ "$classic" = no ] && [ "$venus" = no ]; then exit 0; fi
         C=$(sed -n 's/.*COMMIT=\([0-9a-f]\{40\}\).*/\1/p' drivers/mesa/mesa.sh); M=$RUNNER_TEMP/mesa; git init -q "$M"
         for i in 1 2 3; do git -C "$M" fetch -q --depth 1 https://gitlab.freedesktop.org/mesa/mesa.git "$C" && break; sleep 20; done
-        MESA=$M sh drivers/mesa/mesa.sh
+        git -C "$M" cat-file -e "$C^{commit}"
+        if [ "$classic" = yes ]; then MESA=$M sh drivers/mesa/mesa.sh; fi
+        if [ "$venus" = yes ]; then MESA=$M sh drivers/mesa/mesa.sh venus; fi
     - name: Driver for Mali
       if: ${{ !cancelled() }}
       shell: bash

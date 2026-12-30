@@ -8,13 +8,24 @@
 #include <drm/drm_fourcc.h>
 #include <pthread.h>
 #include "link.h"
+#include "virtio.h"
 extern "C" int HiLogPrint(int type,int level,unsigned domain,const char*tag,const char*fmt,...);
 #define LOG(l,...) HiLogPrint(3,l,0xD001400,"mshvk",__VA_ARGS__)
 enum { ST_NATIVE_BUFFER=1000453001, ST_SWAPCHAIN_IMAGE=1000453002 }; // VK_OHOS_native_buffer is not in the public headers
 struct VkNativeBufferOHOS { VkStructureType sType; const void*pNext; BufferHandle*handle; };
 #define API static VKAPI_ATTR
 static PFN_vkGetInstanceProcAddr tu_gipa; static PFN_GetPhysicalDeviceProcAddr tu_gpdpa; static PFN_vkGetDeviceProcAddr tu_gdpa; static VkInstance inst; static VkDevice dev0;
-static bool mali; static void*driver; static bool load(){ static bool ok=[]{ int k=open("/dev/kgsl-3d0",O_RDWR|O_CLOEXEC),m=-1,d=-1; if(k>=0)close(k); if(k<0){ m=open("/dev/mali0",O_RDWR|O_CLOEXEC); if(m>=0)close(m); } if(k<0&&m<0){ d=open("/dev/dri/renderD128",O_RDWR|O_CLOEXEC); if(d>=0)close(d); } mali=k<0&&m>=0; const char*path=k>=0?"/vendor/lib64/passthrough/vulkan.tu.so":m>=0?"/vendor/lib64/passthrough/vulkan.mali.so":d>=0?"/vendor/lib64/passthrough/vulkan.venus.so":nullptr; if(!path){ LOG(6,"no supported GPU device node"); return false; } LOG(4,"using Vulkan backend %{public}s",path); driver=dlopen(path,RTLD_NOW|RTLD_LOCAL); if(!driver){ LOG(6,"no driver %{public}s: %{public}s",path,dlerror()); return false; } tu_gipa=(PFN_vkGetInstanceProcAddr)dlsym(driver,"vk_icdGetInstanceProcAddr"); tu_gpdpa=(PFN_GetPhysicalDeviceProcAddr)dlsym(driver,"vk_icdGetPhysicalDeviceProcAddr"); auto neg=(VkResult(*)(u32*))dlsym(driver,"vk_icdNegotiateLoaderICDInterfaceVersion"); u32 v=5; if(neg)neg(&v); return tu_gipa!=nullptr; }(); return ok; }
+static bool mali,virtio; static void*driver;
+static bool load(){ static bool ok=[]{
+  int k=open("/dev/kgsl-3d0",O_RDWR|O_CLOEXEC),m=-1; if(k>=0)close(k); else { m=open("/dev/mali0",O_RDWR|O_CLOEXEC); if(m>=0)close(m); }
+  mali=m>=0; virtio=k<0&&!mali&&virtio_render_node();
+  const char*path=k>=0?"/vendor/lib64/passthrough/vulkan.tu.so":mali?"/vendor/lib64/passthrough/vulkan.mali.so":virtio?venus_icd:nullptr;
+  if(!path){ LOG(6,"no supported GPU device node; Virtio DRM: %{public}s",strerror(errno)); return false; }
+  LOG(4,"using Vulkan backend %{public}s",path);
+  driver=dlopen(path,RTLD_NOW|RTLD_LOCAL); if(!driver){ LOG(6,"no driver %{public}s: %{public}s",path,dlerror()); return false; }
+  tu_gipa=(PFN_vkGetInstanceProcAddr)dlsym(driver,"vk_icdGetInstanceProcAddr"); tu_gpdpa=(PFN_GetPhysicalDeviceProcAddr)dlsym(driver,"vk_icdGetPhysicalDeviceProcAddr");
+  auto neg=(VkResult(*)(u32*))dlsym(driver,"vk_icdNegotiateLoaderICDInterfaceVersion"); u32 v=5; if(neg)neg(&v); return tu_gipa!=nullptr;
+}(); return ok; }
 #define I(n) ((PFN_##n)tu_gipa(inst,#n))                                                        // the driver's own function
 #define D(n) ([]{ static PFN_##n f; if(!f)f=(PFN_##n)tu_gdpa(dev0,#n); return f; }())
 static const VkBaseInStructure*find(const void*p,int t){ for(auto*s=(const VkBaseInStructure*)p;s;s=s->pNext)if((int)s->sType==t)return s; return nullptr; }
@@ -163,7 +174,7 @@ API VkResult x_vkCreateInstance(const VkInstanceCreateInfo*c,const VkAllocationC
 static const VkExtensionProperties own[]={{"VK_OHOS_native_buffer",11},{"VK_OHOS_external_memory",1}};
 static const char*const need[]={"VK_KHR_external_memory_fd","VK_EXT_external_memory_dma_buf","VK_EXT_image_drm_format_modifier","VK_KHR_external_semaphore_fd","VK_KHR_external_fence_fd","VK_KHR_push_descriptor"};
 static bool ext_has(const VkExtensionProperties*e,u32 n,const char*name){ for(u32 i=0;i<n;i++)if(!strcmp(e[i].extensionName,name))return true; return false; }
-static bool bridge_extensions(const VkExtensionProperties*e,u32 n){ for(auto*s:need)if(!ext_has(e,n,s))return false; return true; }
+static bool bridge_extensions(const VkExtensionProperties*e,u32 n){ for(auto*s:need)if(!ext_has(e,n,s)){ if(virtio)LOG(6,"Venus cannot import HarmonyOS buffers: missing %{public}s",s); return false; } return true; }
 API VkResult x_vkEnumerateDeviceExtensionProperties(VkPhysicalDevice p,const char*layer,u32*n,VkExtensionProperties*o){ auto f=I(vkEnumerateDeviceExtensionProperties); u32 k=0; VkResult r=f(p,layer,&k,nullptr); if(r)return r; VkExtensionProperties*t=k?(VkExtensionProperties*)calloc(k,sizeof(VkExtensionProperties)):nullptr; if(k&&!t)return VK_ERROR_OUT_OF_HOST_MEMORY; r=f(p,layer,&k,t); if(r){ free(t); return r; } bool bridge=!layer&&bridge_extensions(t,k); u32 total=k+(bridge?2:0); if(!o)*n=total; else { u32 cap=*n,c=cap<total?cap:total,base=c<k?c:k; if(base)memcpy(o,t,base*sizeof *t); if(c>k)memcpy(o+k,own,(c-k)*sizeof *o); *n=c; r=c<total?VK_INCOMPLETE:VK_SUCCESS; } free(t); return r; }
 API VkResult x_vkCreateDevice(VkPhysicalDevice p,const VkDeviceCreateInfo*c,const VkAllocationCallbacks*a,VkDevice*o){ u32 en=0; auto enumerate=I(vkEnumerateDeviceExtensionProperties); VkResult r=enumerate(p,nullptr,&en,nullptr); if(r)return r; VkExtensionProperties*available=en?(VkExtensionProperties*)calloc(en,sizeof(VkExtensionProperties)):nullptr; if(en&&!available)return VK_ERROR_OUT_OF_HOST_MEMORY; r=enumerate(p,nullptr,&en,available); bool bridge=r==VK_SUCCESS&&bridge_extensions(available,en); free(available); if(!bridge)return VK_ERROR_FEATURE_NOT_PRESENT; VkDeviceCreateInfo k=*c; const char**e=(const char**)calloc(k.enabledExtensionCount+16,sizeof(char*)); if(!e)return VK_ERROR_OUT_OF_HOST_MEMORY; u32 n=0; for(u32 i=0;i<c->enabledExtensionCount;i++)if(!strstr(c->ppEnabledExtensionNames[i],"_OHOS_")&&!strstr(c->ppEnabledExtensionNames[i],"_HUAWEI_"))e[n++]=c->ppEnabledExtensionNames[i]; for(auto*s:need){ bool have=false; for(u32 i=0;i<n;i++)have|=!strcmp(e[i],s); if(!have)e[n++]=s; } k.enabledExtensionCount=n; k.ppEnabledExtensionNames=e; tu_gdpa=I(vkGetDeviceProcAddr); r=I(vkCreateDevice)(p,&k,a,o); if(!r){ if(!dev0)dev0=*o; } else { LOG(6,"device: %{public}d",r); for(u32 i=0;i<n;i++)LOG(5,"asked for %{public}s",e[i]); } free(e); return r; }
 #include "blur.h"
