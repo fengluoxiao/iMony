@@ -16,6 +16,7 @@
     <string name="what_it_takes_to_run">HarmonyOSを動かすために必要な条件です。</string>
     <string name="chip">チップ</string>
     <string name="needs_adreno_or_mali">%1$s（必要: AdrenoかMaliのGPU）</string>
+    <string name="virtio_vulkan_no_renderer">%1$s（Virtio Vulkanを検出。HarmonyOS用描画バックエンドは未対応）</string>
     <string name="needs_12_or_newer">%1$s（必要: 12以上）</string>
     <string name="kernel">カーネル</string>
     <string name="needs_4_19_or_newer">%1$s（必要: 4.19以上）</string>

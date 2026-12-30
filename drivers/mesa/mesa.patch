@@ -2020,3 +2020,27 @@
  
     const struct spirv_capabilities spirv_caps =
        vk_physical_device_get_spirv_capabilities(device->physical);
+--- a/src/virtio/vulkan/vn_renderer_virtgpu.c
++++ b/src/virtio/vulkan/vn_renderer_virtgpu.c
+@@ -1199,4 +1199,17 @@
+ static VkResult
+ virtgpu_open(struct virtgpu *gpu)
+ {
++#ifdef MSH_OHOS
++   static char no_primary[] = "";
++   static char render_node[] = "/dev/dri/renderD128";
++   char *nodes[DRM_NODE_MAX] = { 0 };
++   nodes[DRM_NODE_PRIMARY] = no_primary;
++   nodes[DRM_NODE_RENDER] = render_node;
++   drmDevice dev = {
++      .nodes = nodes,
++      .available_nodes = 1 << DRM_NODE_RENDER,
++      .bustype = DRM_BUS_PLATFORM,
++   };
++   return virtgpu_open_device(gpu, &dev);
++#else
+    drmDevicePtr devs[8];
+@@ -1219,2 +1232,3 @@
+    return result;
++#endif
+ }

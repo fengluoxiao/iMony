@@ -5,11 +5,13 @@
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
 #include <jni.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#include <vulkan/vulkan.h>
 typedef uint32_t u32; typedef uint64_t u64;
 enum{ REG=0xb602,BIT=1u<<18,PART=1<<16 };
 static u32 odd(u32 v){ return ~__builtin_popcount(v)&1; } // the check bit of a command's head
@@ -26,3 +28,18 @@ extern "C" JNIEXPORT jint JNICALL Java_moe_n4tsu_ash_Gpu_hint(JNIEnv*,jclass){ E
   EGLSurface s=eglCreatePbufferSurface(d,c,size); EGLContext x=eglCreateContext(d,c,EGL_NO_CONTEXT,two); int r=-1;
   if(s&&x&&eglMakeCurrent(d,s,s,x)){ const char*g=(const char*)glGetString(GL_RENDERER); if(g&&strstr(g,"Adreno")&&strstr(g,"740")){ glClearColor(1,0,0,1); glClear(GL_COLOR_BUFFER_BIT); u32 p; glReadPixels(0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,&p); r=written(); } eglMakeCurrent(d,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT); }
   if(x)eglDestroyContext(d,x); if(s)eglDestroySurface(d,s); eglReleaseThread(); return r; }
+
+// This reports Android's loader capabilities only; it does not test the HarmonyOS dma-buf bridge.
+static bool has_extension(const VkExtensionProperties* props, u32 count, const char* name){ for(u32 i=0;i<count;i++)if(!strcmp(props[i].extensionName,name))return true; return false; }
+extern "C" JNIEXPORT jstring JNICALL Java_moe_n4tsu_ash_Gpu_probe(JNIEnv* env,jclass){
+  char text[768]; VkApplicationInfo app={VK_STRUCTURE_TYPE_APPLICATION_INFO,nullptr,"Droidmony probe",1,"Droidmony",1,VK_API_VERSION_1_0}; VkInstanceCreateInfo ci={VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,nullptr,0,&app,0,nullptr,0,nullptr}; VkInstance instance=VK_NULL_HANDLE;
+  VkResult r=vkCreateInstance(&ci,nullptr,&instance); if(r!=VK_SUCCESS){ snprintf(text,sizeof text,"vkCreateInstance=%d",r); return env->NewStringUTF(text); }
+  u32 count=0; r=vkEnumeratePhysicalDevices(instance,&count,nullptr); if(r!=VK_SUCCESS||!count){ snprintf(text,sizeof text,"no Vulkan physical device (result=%d, count=%u)",r,count); vkDestroyInstance(instance,nullptr); return env->NewStringUTF(text); }
+  VkPhysicalDevice devices[16]; u32 used=count<16?count:16; r=vkEnumeratePhysicalDevices(instance,&used,devices); if(r!=VK_SUCCESS||!used){ snprintf(text,sizeof text,"physical-device enumeration failed: %d",r); vkDestroyInstance(instance,nullptr); return env->NewStringUTF(text); }
+  VkPhysicalDeviceProperties properties; vkGetPhysicalDeviceProperties(devices[0],&properties); u32 n=0; r=vkEnumerateDeviceExtensionProperties(devices[0],nullptr,&n,nullptr); VkExtensionProperties* extensions=nullptr;
+  if(r==VK_SUCCESS&&n){ extensions=(VkExtensionProperties*)calloc(n,sizeof(VkExtensionProperties)); if(!extensions){ vkDestroyInstance(instance,nullptr); return env->NewStringUTF("out of memory listing Vulkan extensions"); } u32 cap=n; r=vkEnumerateDeviceExtensionProperties(devices[0],nullptr,&cap,extensions); }
+  if(r!=VK_SUCCESS){ snprintf(text,sizeof text,"%s; extension enumeration failed: %d",properties.deviceName,r); free(extensions); vkDestroyInstance(instance,nullptr); return env->NewStringUTF(text); }
+  bool ahb=has_extension(extensions,n,"VK_ANDROID_external_memory_android_hardware_buffer"); bool memory_fd=has_extension(extensions,n,"VK_KHR_external_memory_fd"); bool dma=has_extension(extensions,n,"VK_EXT_external_memory_dma_buf"); bool modifier=has_extension(extensions,n,"VK_EXT_image_drm_format_modifier"); bool sem=has_extension(extensions,n,"VK_KHR_external_semaphore_fd"); bool fence=has_extension(extensions,n,"VK_KHR_external_fence_fd");
+  snprintf(text,sizeof text,"%s; API %u.%u.%u; AHB=%d memory-fd=%d dma-buf=%d DRM-modifier=%d semaphore-fd=%d fence-fd=%d",properties.deviceName,VK_VERSION_MAJOR(properties.apiVersion),VK_VERSION_MINOR(properties.apiVersion),VK_VERSION_PATCH(properties.apiVersion),ahb,memory_fd,dma,modifier,sem,fence);
+  free(extensions); vkDestroyInstance(instance,nullptr); return env->NewStringUTF(text);
+}

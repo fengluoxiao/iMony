@@ -10,6 +10,7 @@ Once:
 
 1. `sh tools/sysroot.sh` puts the headers for HarmonyOS' side into `build/sysroot`.
 2. `MESA=GIT_CHECKOUT sh drivers/mesa/mesa.sh` builds Turnip and OpenGL ES (`build/vulkan.tu.so`, `build/gles`). The commit is named in the script.
+   `MESA=GIT_CHECKOUT sh drivers/mesa/mesa.sh venus` separately builds an experimental musl Venus ICD (`build/vulkan.venus.so`) with pinned venus-protocol 1.1.3 and libdrm 2.4.125. Packaging it makes the wrapper try Venus when `/dev/dri/renderD128` is present; this is not full GPU support yet because DRM discovery, native-buffer import and display fences still need device validation.
 3. `sh drivers/mali/mali.sh` fetches Mesa and the patches for Arm's kernel driver at the commits named in it, and builds PanVK (`build/vulkan.mali.so`). On Linux only; the packages it needs are in `.github/actions/parts/action.yml`.
 4. `sh chip/build.sh` fetches OpenHarmony's sources and builds the security chip (`build/chip`). The commits are in `chip/sources.txt`; `REF=master` takes the newest instead. No firmware is needed: the names of HarmonyOS' functions in `chip/names.txt` are enough for the linker.
 
@@ -24,6 +25,7 @@ Then:
 
 ## Tests
 * `sh tests/display.sh` uses the NDK and adb to test display registration, buffer allocation and frame fences on an Android phone. It needs no firmware or installed app. The Android handler acknowledges the frame without a visible surface, so this checks the display protocol only.
+* `tests/dev.cc` additionally probes `/dev/dri/renderD128` and the existing release-fence path when run inside a guest. Virtio still requires a real completion fence; a generic eventfd is not a substitute.
 * `./gradlew :shared:jvmTest` (part of `build.sh`). `DROIDMONY_SIGNER=hap-sign-tool.jar` also checks signed HAPs with OpenHarmony's own tool, `DROIDMONY_HAP=FILE` with a real package.
 * `sh tools/try.sh UPDATE.zip DIR` makes a HarmonyOS out of an update package on the computer, with the code that runs on the phone.
 * `sh tools/licenses.sh` after changing a dependency: is every library on the app's page of licences?

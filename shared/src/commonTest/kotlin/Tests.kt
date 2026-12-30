@@ -7,6 +7,10 @@ import kotlin.test.*
 class Tests {
 
     @Test fun graphics() {
+        assertEquals(GpuSupport.NATIVE, Graphics.support(mali = true, adreno = false, virtio = false))
+        assertEquals(GpuSupport.NATIVE, Graphics.support(mali = false, adreno = true, virtio = true))
+        assertEquals(GpuSupport.VIRTIO_EXPERIMENTAL, Graphics.support(mali = false, adreno = false, virtio = true))
+        assertEquals(GpuSupport.NONE, Graphics.support(mali = false, adreno = false, virtio = false))
         assertEquals(mapOf("PANVK_KBASE_TILER_IR" to "0"), Graphics.environment("Tensor G4", true) { error("not an Adreno") })
         assertTrue(Graphics.environment("Tensor G4", false) { -1 }.isEmpty())
         assertTrue(Graphics.environment("Tensor G3", true) { -1 }.isEmpty())

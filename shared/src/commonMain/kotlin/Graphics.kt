@@ -1,7 +1,15 @@
 package droidmony
 
+enum class GpuSupport { NATIVE, VIRTIO_EXPERIMENTAL, NONE }
+
 /** What Mesa needs in the environment before HarmonyOS starts. */
 object Graphics {
+    fun support(mali: Boolean, adreno: Boolean, virtio: Boolean): GpuSupport = when {
+        mali || adreno -> GpuSupport.NATIVE
+        virtio -> GpuSupport.VIRTIO_EXPERIMENTAL
+        else -> GpuSupport.NONE
+    }
+
     fun environment(soc: String, mali: Boolean, adrenoHint: () -> Int): Map<String, String> = when {
         // On Tensor G4 (Mali-G715, kbase 1.38) only the first stream in a group runs.
         // Give each subqueue its own group or vkCreateDevice times out on the second one.
