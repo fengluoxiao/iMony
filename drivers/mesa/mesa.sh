@@ -10,6 +10,10 @@ OC=$(dirname "$LLD")/rust-objcopy; mkdir -p "$W/bin" "$W/lib"; ln -sf "$LLD" "$W
 if [ ! -d "$W/mesa" ]; then [ -n "$MESA" ] || { echo "MESA= names a git checkout of Mesa"; exit 1; }; mkdir "$W/mesa.new"; git -C "$MESA" archive $COMMIT | tar -xf - -C "$W/mesa.new"; patch -s -p1 -d "$W/mesa.new" < "$H/mesa.patch"; mv "$W/mesa.new" "$W/mesa"; fi
 if [ "$MODE" = venus ]; then PKG=pkg-config; PKGDIR=$W/drm-venus/lib/pkgconfig; fi
 . "$H/cross.sh"
+if [ "$MODE" = venus ]; then
+  clang -target aarch64-linux-musl -O2 -fPIC -ffreestanding -c "$H/compat.c" -o "$W/lib/libc_compat.o"
+  "$W/bin/gnuar" csr "$W/lib/libcxxshim.a" "$W/lib/cxx.o" "$W/lib/libc_compat.o"
+fi
 setup() { d=$1; vk=$2; shift 2; [ -f "$W/$d/build.ninja" ] || meson setup "$W/$d" "$W/mesa" --cross-file "$W/cross.ini" --wrap-mode=nodownload -Dbuildtype=release -Db_ndebug=true -Dplatforms= -Dvulkan-drivers=$vk -Dfreedreno-kmds=kgsl -Dopengl=false -Dglx=disabled -Dgbm=disabled -Dglvnd=disabled -Dllvm=disabled -Dshader-cache=enabled -Dshader-cache-max-size=256M -Dzstd=disabled -Dzlib=disabled -Dexpat=disabled -Dxmlconfig=disabled -Dlibunwind=disabled -Dvalgrind=disabled -Dbuild-tests=false -Dvideo-codecs= -Dtools= -Dvulkan-icd-dir=x "$@" > "$W/$d-setup.log" 2>&1 || { tail -8 "$W/$d-setup.log"; exit 1; }; }
 make() { d=$1; shift; ninja -C "$W/$d" "$@" > "$W/link.log" 2>&1 || { grep -E 'error|FAILED' "$W/link.log" | head; exit 1; }; }
 O=$R/build; mkdir -p "$O/gles"
@@ -27,8 +31,11 @@ if [ "$MODE" = venus ]; then
   v=$(PKG_CONFIG_LIBDIR="$PKGDIR" pkg-config --modversion libdrm) || { echo "libdrm pkg-config file not found in $PKGDIR" >&2; exit 1; }
   [ "$v" = 2.4.125 ] || { echo "expected libdrm 2.4.125, found $v" >&2; exit 1; }
   setup venus virtio -Dgallium-drivers= -Dgles1=disabled -Dgles2=disabled -Degl=disabled
+  rm -f "$W/venus/src/virtio/vulkan/libvulkan_virtio.so"
   make venus src/virtio/vulkan/libvulkan_virtio.so
   DYLD_LIBRARY_PATH=${OC%/lib/rustlib*}/lib LD_LIBRARY_PATH=${OC%/lib/rustlib*}/lib "$OC" --strip-unneeded "$W/venus/src/virtio/vulkan/libvulkan_virtio.so" "$O/vulkan.venus.so"
+  N=$(command -v llvm-nm || ls /usr/lib/llvm-*/bin/llvm-nm 2>/dev/null | head -1); [ -n "$N" ] || { echo "llvm-nm is required to check the Venus ABI" >&2; exit 1; }
+  if "$N" -D --undefined-only "$O/vulkan.venus.so" | grep -E ' pthread_(cancel|setcanceltype)(@.*)?$'; then echo "Venus still imports a cancellation function that HarmonyOS does not export" >&2; exit 1; fi
   ls -la "$O/vulkan.venus.so"
   exit 0
 fi
