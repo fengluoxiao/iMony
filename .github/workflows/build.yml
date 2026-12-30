@@ -1,4 +1,6 @@
-# Every change is built from its sources and tested. The APK can be tried, but its key is made for that one build: it is no update for a release
+# Every change is built from its sources and tested. Main/manual APKs use the
+# persistent DROIDMONY_CI_KEY secret so adb install -r keeps app data. PRs and
+# the reusable Release build intentionally use an ephemeral key.
 name: Build
 on:
   push:
@@ -62,6 +64,23 @@ jobs:
           distribution: temurin
           java-version: 21
           cache: ${{ inputs.cache != 'no' && 'gradle' || '' }}
+      - name: Prepare persistent CI signing key
+        if: github.event_name != 'pull_request' && github.event_name != 'workflow_call'
+        env:
+          CI_KEY: ${{ secrets.DROIDMONY_CI_KEY }}
+          CI_PASS: ${{ secrets.DROIDMONY_CI_KEY_PASS }}
+        run: |
+          set -eu
+          [ -n "$CI_KEY" ] && [ -n "$CI_PASS" ] || {
+            echo "::error::Set repository secrets DROIDMONY_CI_KEY (base64 JKS) and DROIDMONY_CI_KEY_PASS before building a stable APK";
+            exit 1;
+          }
+          umask 077
+          printf '%s' "$CI_KEY" | base64 -d > "$RUNNER_TEMP/droidmony-ci.jks"
+          printf '%s' "$CI_PASS" > "$RUNNER_TEMP/droidmony-ci.pass"
+          echo "DROIDMONY_KEY=$RUNNER_TEMP/droidmony-ci.jks" >> "$GITHUB_ENV"
+          echo "DROIDMONY_KEY_PASS_FILE=$RUNNER_TEMP/droidmony-ci.pass" >> "$GITHUB_ENV"
+          echo "DROIDMONY_KEY_ALIAS=droidmony" >> "$GITHUB_ENV"
       - uses: ./.github/actions/parts
         with:
           cache: ${{ inputs.cache }}

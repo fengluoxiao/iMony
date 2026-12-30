@@ -56,7 +56,10 @@ static void display_fail(u64 seq,const char*why){ // cl is held
 }
 static void release_if_ready(){ // cl is held
   if(!pending_release||!release_ready||retiring||release_failed)return;
-  if(!reply(D_DONE,pending_release)){ display_fail(pending_release,"completion reply could not be sent"); return; }
+  const u64 seq=pending_release;
+  if(!reply(D_DONE,seq)){ display_fail(seq,"completion reply could not be sent"); return; }
+  static u32 said;
+  if(said++<8)LOG("Virtio display frame %llu released (D_DONE)",(unsigned long long)seq);
   last_release=pending_release; pending_release=0; release_ready=false;
 }
 static bool begin_frame(DisplayLink link,u64 seq){ cl.lock(); bool ok=active(link)&&!release_failed;
@@ -114,9 +117,11 @@ static const char*previous_released(Flight*f,Stats*st){
   close_fences(fds,n); return error;
 }
 static void complete(void*p,Stats*st){ Flight*f=(Flight*)p;
-  const char*error=f->link.sync?previous_released(f,st):nullptr;
+  const char*error=!st?"missing SurfaceControl completion stats":f->link.sync?previous_released(f,st):nullptr;
+  static u32 said;
+  if(said++<8||error)LOG("SurfaceControl transaction complete: frame %llu, %d layers%s%s%s",(unsigned long long)f->seq,f->n,error?" (":"",error?error:"",error?")":"");
   for(int i=0;i<f->n;i++){
-    if(!f->link.sync){ int fd=ASurfaceTransactionStats_getPreviousReleaseFenceFd(st,f->l[i].s); if(fd>=0){ pollfd q={fd,1,0}; poll(&q,1,100); close(fd); } }
+    if(!f->link.sync&&st){ int fd=ASurfaceTransactionStats_getPreviousReleaseFenceFd(st,f->l[i].s); if(fd>=0){ pollfd q={fd,1,0}; poll(&q,1,100); close(fd); } }
     ASurfaceControl_release(f->l[i].s); if(f->l[i].old)buf_drop(f->l[i].old,1,false);
   }
   if(f->detach)retire_end(f->link,error); else finish_frame(f->link,f->seq,error);
@@ -152,21 +157,32 @@ static bool valid_frame(const DMsg&m,size_t bytes,int nf){
 }
 // The picture goes to Android only when the GPU has finished it: with the fence alone the panel showed pictures that were still being drawn (flicker that no recording shows).
 static void show(DisplayLink link,DMsg&m,size_t bytes,int*fds,int nf){
+  static u32 entered;
+  if(entered++<8)LOG("Virtio display frame %llu received: %u layers, %d fences, %llu bytes",(unsigned long long)m.seq,m.n,nf,(unsigned long long)bytes);
   if(!begin_frame(link,m.seq)){ close_fences(fds,nf); return; }
   if(link.sync){ const char*error=valid_frame(m,bytes,nf)?wait_fences(fds,nf):"malformed display frame";
-    if(error){ close_fences(fds,nf); finish_frame(link,m.seq,error); return; } }
+    if(error){ LOG("Virtio display frame %llu acquire failed: %s",(unsigned long long)m.seq,error); close_fences(fds,nf); finish_frame(link,m.seq,error); return; } }
   else for(int i=0;i<nf;i++){ pollfd q={fds[i],1,0}; poll(&q,1,1000); }
   if(pace&&pace*2<=HZ){ static u64 before; timespec x; clock_gettime(1,&x); u64 at=(u64)x.s*1000000000+(u64)x.n,next=before+1000000000/(u32)pace; if(next>at&&next-at<100000000){ usleep((u32)((next-at)/1000)); at=next; } before=at; } // small, in the app's pages: HarmonyOS waits with the next picture until this one was taken
   sl.lock(); if(!display_current(link)){ sl.unlock(); close_fences(fds,nf); return; }
-  if(!visible||!root){ const char*error=link.sync&&root?"hidden surface still owns display buffers":nullptr; sl.unlock(); close_fences(fds,nf); finish_frame(link,m.seq,error); return; }
+  if(!visible||!root){ const char*error=link.sync?"surface unavailable":nullptr; if(link.sync)LOG("Virtio display frame %llu dropped: %s",(unsigned long long)m.seq,error); sl.unlock(); close_fences(fds,nf); finish_frame(link,m.seq,error); return; }
   Tx*t=ASurfaceTransaction_create(); if(!t){ sl.unlock(); close_fences(fds,nf); finish_frame(link,m.seq,"SurfaceControl transaction allocation failed"); return; }
-  Flight*f=new Flight{}; f->link=link; f->seq=m.seq; shown_sync=link.sync; bool used[D_MAXL]={}; if(m.n>D_MAXL)m.n=D_MAXL; if(!frames++)LOG("first picture: %u layers",m.n); { timespec x; clock_gettime(1,&x); __atomic_store_n(&pulse,((u64)x.s*1000000+(u64)x.n/1000)<<20|(frames&0xfffff),__ATOMIC_RELAXED); } now_n=m.n; memcpy(now_l,m.l,m.n*sizeof(DLayer));
+  Flight*f=new Flight{}; f->link=link; f->seq=m.seq; shown_sync=link.sync; bool used[D_MAXL]={}; if(m.n>D_MAXL)m.n=D_MAXL; now_n=m.n; memcpy(now_l,m.l,m.n*sizeof(DLayer));
+  // A newly-created child of a SurfaceView is not guaranteed to inherit the
+  // window crop/visibility on virtual displays. Set both on the same
+  // transaction as the first buffer, so the first accepted frame is visible.
+  ASurfaceTransaction_setVisibility(t,root,1); ASurfaceTransaction_setCrop(t,root,viewport.place({0,0,W,H}));
   for(u32 i=0;i<m.n;i++){ DLayer&d=m.l[i]; u64 old=onsc[i];
     if(!layer(t,i,d,d.fence>=0&&d.fence<nf?&fds[d.fence]:nullptr))continue;
     f->l[f->n++]={sc[i],old}; used[i]=true; }
   for(int i=0;i<D_MAXL;i++)if(!used[i]&&shown[i]){ ASurfaceTransaction_setVisibility(t,sc[i],0); ASurfaceTransaction_setBuffer(t,sc[i],nullptr,-1); f->l[f->n].s=sc[i]; f->l[f->n++].old=onsc[i]; onsc[i]=0; shown[i]=false; }
+  if(!f->n){ LOG("Virtio display frame %llu has no valid layers",(unsigned long long)m.seq); delete f; ASurfaceTransaction_delete(t); sl.unlock(); close_fences(fds,nf); finish_frame(link,m.seq,"no valid display layers"); return; }
   for(int i=0;i<f->n;i++)ASurfaceControl_acquire(f->l[i].s); // a turn can replace the surface before complete()
-  if(u64 at=next_slot())ASurfaceTransaction_setDesiredPresentTime(t,(long)at); ASurfaceTransaction_setOnComplete(t,f,complete); ASurfaceTransaction_apply(t); ASurfaceTransaction_delete(t); sl.unlock(); close_fences(fds,nf); }
+  const int submitted_layers=f->n; const u64 submitted_seq=f->seq;
+  if(u64 at=next_slot())ASurfaceTransaction_setDesiredPresentTime(t,(long)at); ASurfaceTransaction_setOnComplete(t,f,complete); ASurfaceTransaction_apply(t); ASurfaceTransaction_delete(t);
+  if(!frames)LOG("first picture submitted: frame %llu, %d layers",(unsigned long long)submitted_seq,submitted_layers);
+  frames++; { timespec x; clock_gettime(1,&x); __atomic_store_n(&pulse,((u64)x.s*1000000+(u64)x.n/1000)<<20|(frames&0xfffff),__ATOMIC_RELAXED); }
+  sl.unlock(); close_fences(fds,nf); }
 static bool detach_root(DisplayLink link){ // sl is held
   Tx*t=ASurfaceTransaction_create(); if(!t)return false;
   const bool strict=shown_sync||link.sync;
