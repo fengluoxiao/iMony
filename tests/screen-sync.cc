@@ -1,6 +1,5 @@
-// Host-side regression test for the Android display peer. A temporary missing
-// Surface must release the guest's synchronous frame instead of ending the
-// display connection.
+// Host-side regression tests for the Android display peer across Surface
+// replacement and the bounded no-Surface fallback.
 #define sendmsg screen_test_sendmsg
 #define shutdown screen_test_shutdown
 #define __errno screen_test_errno
@@ -14,6 +13,12 @@ struct Sent {
 };
 static Sent sent[8];
 static int sent_n,shutdowns,test_errno;
+static void(*complete_cb)(void*,Stats*);
+static void*complete_arg;
+static bool transactions_ready;
+static int applies;
+
+extern "C" int pthread_join(long,void**);
 
 extern "C" ssize_t screen_test_sendmsg(int,const msghdr*h,int){
     if(!h||h->iovlen!=1||sent_n==8)return -1;
@@ -33,9 +38,9 @@ extern "C" int screen_test_eventfd(u32,int){ return -1; }
 
 extern "C" int __android_log_print(int,const char*,const char*,...){ return 0; }
 extern "C" {
-Tx*ASurfaceTransaction_create(){ return nullptr; }
+Tx*ASurfaceTransaction_create(){ return transactions_ready?(Tx*)1:nullptr; }
 void ASurfaceTransaction_delete(Tx*){}
-void ASurfaceTransaction_apply(Tx*){}
+void ASurfaceTransaction_apply(Tx*){ applies++; }
 void ASurfaceTransaction_setCrop(Tx*,SC*,const ARect&){}
 void ASurfaceTransaction_setVisibility(Tx*,SC*,signed char){}
 void ASurfaceTransaction_setDesiredPresentTime(Tx*,long){}
@@ -45,7 +50,7 @@ void ASurfaceTransaction_setBuffer(Tx*,SC*,AHB*,int){}
 void ASurfaceTransaction_setBufferAlpha(Tx*,SC*,float){}
 void ASurfaceTransaction_setBufferTransparency(Tx*,SC*,signed char){}
 void ASurfaceTransaction_setColor(Tx*,SC*,float,float,float,float,int){}
-void ASurfaceTransaction_setOnComplete(Tx*,void*,void(*)(void*,Stats*)){}
+void ASurfaceTransaction_setOnComplete(Tx*,void*arg,void(*cb)(void*,Stats*)){ complete_arg=arg; complete_cb=cb; }
 void ASurfaceTransaction_setFrameRate(Tx*,SC*,float,signed char){}
 void ASurfaceTransaction_reparent(Tx*,SC*,SC*){}
 void ASurfaceControl_acquire(SC*){}
@@ -78,8 +83,25 @@ static int fail(const char*what){
     return 1;
 }
 
+static void*new_surface(void*){
+    usleep(30000);
+    sl.lock();
+    root=(SC*)1; for(auto&s:sc)s=(SC*)2; visible=true; surface_stalled=false;
+    sl.unlock();
+    return nullptr;
+}
+
+static void reset_messages(){
+    sent_n=shutdowns=applies=0; complete_cb=nullptr; complete_arg=nullptr;
+}
+
 int main(){
     W=640; H=480; HZ=60; DPI=160;
+    viewport.fit(W,H,W,H,0);
+
+    // If no Surface comes back in time, release the guest so background work
+    // does not block, and drop later frames without another grace period.
+    surface_grace_ns=0; transactions_ready=false;
     visible=false; root=nullptr;
     DisplayLink link=display_open(7,true);
     int fds[1]={-1};
@@ -87,8 +109,26 @@ int main(){
         DMsg m={};
         m.type=D_SHOW; m.n=1; m.seq=seq; m.l[0].fence=-1;
         show(link,m,D_HEAD+sizeof(DLayer),fds,0);
-        if(sent_n!=(int)seq||sent[seq-1].type!=D_DONE||sent[seq-1].seq!=seq||shutdowns)
+        if(sent_n!=(int)seq||sent[seq-1].type!=D_DONE||sent[seq-1].seq!=seq||shutdowns||!surface_stalled)
             return fail("temporary missing Surface broke synchronous display");
     }
+
+    // A replacement Surface inside the grace period must receive the original
+    // producer-owned frame. D_DONE waits until that transaction completes.
+    reset_messages();
+    DisplayLink next=display_open(8,true); reset_messages();
+    surface_grace_ns=500000000ull; surface_stalled=false; transactions_ready=true;
+    visible=false; root=nullptr;
+    long thread;
+    if(pthread_create(&thread,nullptr,new_surface,nullptr))return fail("could not create Surface replacement thread");
+    DMsg m={};
+    m.type=D_SHOW; m.n=1; m.seq=1; m.l[0].fence=-1; m.l[0].dst[2]=W; m.l[0].dst[3]=H; m.l[0].flags=1; m.l[0].alpha=1; m.l[0].color=0xffffff;
+    show(next,m,D_HEAD+sizeof(DLayer),fds,0);
+    if(pthread_join(thread,nullptr))return fail("could not join Surface replacement thread");
+    if(applies!=1||sent_n||!complete_cb||pending_release!=1||shutdowns)
+        return fail("replacement Surface did not hold the synchronous frame");
+    complete_cb(complete_arg,(Stats*)1);
+    if(sent_n!=1||sent[0].type!=D_DONE||sent[0].seq!=1||shutdowns)
+        return fail("replacement Surface did not release the synchronous frame");
     return 0;
 }

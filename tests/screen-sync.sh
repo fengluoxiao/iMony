@@ -6,4 +6,4 @@ clang++ -std=c++20 -DSYSTEM_NEW -Idrivers -Iprotocol \
   -Wno-deprecated-volatile tests/screen-sync.cc -pthread -ldl -lm \
   -o build/tests/screen-sync
 build/tests/screen-sync
-echo "Temporary missing Surface release recovery passed"
+echo "Synchronous Surface replacement and fallback passed"

@@ -42,6 +42,9 @@ static SC*root,*sc[D_MAXL]; static Win*cur_win; static u64 onsc[D_MAXL]; static 
 struct DisplayLink{ u64 epoch; bool sync; }; static Lk cl; static int comp=-1; static DisplayLink display;
 // The synchronous peer has one outstanding frame; a surface detach can add more previous buffers to release.
 static u64 pending_release,last_release; static u32 retiring; static bool release_ready,release_failed;
+// A Surface replacement can briefly leave no root. Keep the synchronous frame
+// producer-owned during that gap; the guest stops waiting for D_DONE after 6s.
+static u64 surface_grace_ns=3000000000ull; static bool surface_stalled; // sl is held
 static bool reply(u32 type,u64 seq,int how=0x4000){ DMsg m; memset(&m,0,D_HEAD); m.type=type; m.seq=seq; return put(comp,m,D_HEAD,-1,how); }
 static bool active(DisplayLink link){ return comp>=0&&link.epoch&&display.epoch==link.epoch; } // cl is held
 static DisplayLink display_link(){ cl.lock(); DisplayLink link=comp<0?DisplayLink{}:display; cl.unlock(); return link; }
@@ -159,19 +162,34 @@ static bool valid_frame(const DMsg&m,size_t bytes,int nf){
 static void show(DisplayLink link,DMsg&m,size_t bytes,int*fds,int nf){
   static u32 entered;
   if(entered++<8)LOG("Virtio display frame %llu received: %u layers, %d fences, %llu bytes",(unsigned long long)m.seq,m.n,nf,(unsigned long long)bytes);
+  const u64 frame_at=link.sync?mono():0;
+  const u64 surface_deadline=frame_at&&surface_grace_ns?frame_at+surface_grace_ns:0;
   if(!begin_frame(link,m.seq)){ close_fences(fds,nf); return; }
   if(link.sync){ const char*error=valid_frame(m,bytes,nf)?wait_fences(fds,nf):"malformed display frame";
     if(error){ LOG("Virtio display frame %llu acquire failed: %s",(unsigned long long)m.seq,error); close_fences(fds,nf); finish_frame(link,m.seq,error); return; } }
   else for(int i=0;i<nf;i++){ pollfd q={fds[i],1,0}; poll(&q,1,1000); }
   if(pace&&pace*2<=HZ){ static u64 before; timespec x; clock_gettime(1,&x); u64 at=(u64)x.s*1000000000+(u64)x.n,next=before+1000000000/(u32)pace; if(next>at&&next-at<100000000){ usleep((u32)((next-at)/1000)); at=next; } before=at; } // small, in the app's pages: HarmonyOS waits with the next picture until this one was taken
-  sl.lock(); if(!display_current(link)){ sl.unlock(); close_fences(fds,nf); return; }
+  sl.lock();
+  bool surface_waited=false;
+  while((!visible||!root)&&link.sync&&!surface_stalled&&surface_deadline){
+    const u64 now=mono();
+    if(!display_current(link)){ sl.unlock(); close_fences(fds,nf); return; }
+    if(!now||now>=surface_deadline)break;
+    if(!surface_waited)LOG("Virtio display frame %llu waiting for Surface (up to %llu ms)",(unsigned long long)m.seq,(unsigned long long)(surface_grace_ns/1000000));
+    surface_waited=true;
+    u64 ms=(surface_deadline-now+999999)/1000000; if(ms>10)ms=10;
+    sl.unlock(); usleep((u32)(ms*1000)); sl.lock();
+  }
+  if(!display_current(link)){ sl.unlock(); close_fences(fds,nf); return; }
   if(!visible||!root){
-    // A Surface can disappear briefly while Android replaces it. The frame is
-    // dropped, but its buffers are still free, so synchronous display release
-    // must continue instead of turning this into a permanent protocol failure.
-    if(link.sync)LOG("Virtio display frame %llu dropped: surface unavailable",(unsigned long long)m.seq);
+    if(link.sync){
+      surface_stalled=true;
+      const u64 now=mono(),waited=frame_at&&now?now-frame_at:0;
+      LOG("Virtio display frame %llu dropped after %llu ms: surface unavailable",(unsigned long long)m.seq,(unsigned long long)(waited/1000000));
+    }
     sl.unlock(); close_fences(fds,nf); finish_frame(link,m.seq); return;
   }
+  if(surface_waited){ const u64 now=mono(),waited=frame_at&&now?now-frame_at:0; LOG("Virtio display frame %llu Surface returned after %llu ms; submitting",(unsigned long long)m.seq,(unsigned long long)(waited/1000000)); }
   Tx*t=ASurfaceTransaction_create(); if(!t){ sl.unlock(); close_fences(fds,nf); finish_frame(link,m.seq,"SurfaceControl transaction allocation failed"); return; }
   Flight*f=new Flight{}; f->link=link; f->seq=m.seq; shown_sync=link.sync; bool used[D_MAXL]={}; if(m.n>D_MAXL)m.n=D_MAXL; now_n=m.n; memcpy(now_l,m.l,m.n*sizeof(DLayer));
   // A newly-created child of a SurfaceView is not guaranteed to inherit the
@@ -363,7 +381,7 @@ J void Java_moe_n4tsu_ash_Main_surface(void*env,void*,void*surface,int w,int h,i
   if(n&&n==cur_win&&root){
     ANativeWindow_release(n);
     if(!W){ W=panelW; H=panelH; HZ=hz; DPI=dpi; }
-    viewport.fit(W,H,w,h,rotation); pace=hz; visible=true; refit();
+    viewport.fit(W,H,w,h,rotation); pace=hz; visible=true; surface_stalled=false; refit();
     LOG("surface refit %dx%d %d Hz, panel %dx%d rotation %d",w,h,hz,W,H,rotation);
     sl.unlock(); return;
   }
@@ -374,7 +392,7 @@ J void Java_moe_n4tsu_ash_Main_surface(void*env,void*,void*surface,int w,int h,i
     root=ASurfaceControl_createFromWindow(n,"msh"); if(root)for(auto&s:sc)s=ASurfaceControl_create(root,"msh layer");
     if(root)cur_win=n; else ANativeWindow_release(n);
     if(!W){ W=panelW; H=panelH; HZ=hz; DPI=dpi; }
-    viewport.fit(W,H,w,h,rotation); pace=hz; visible=root!=nullptr; if(root&&!link.sync)again();
+    viewport.fit(W,H,w,h,rotation); pace=hz; visible=root!=nullptr; if(root)surface_stalled=false; if(root&&!link.sync)again();
     LOG("surface %dx%d %d Hz, panel %dx%d rotation %d",w,h,hz,W,H,rotation);
   }
   sl.unlock();
