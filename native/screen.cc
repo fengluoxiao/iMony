@@ -170,7 +170,6 @@ static void show(DisplayLink link,DMsg&m,size_t bytes,int*fds,int nf){
   else for(int i=0;i<nf;i++){ pollfd q={fds[i],1,0}; poll(&q,1,1000); }
   if(pace&&pace*2<=HZ){ static u64 before; timespec x; clock_gettime(1,&x); u64 at=(u64)x.s*1000000000+(u64)x.n,next=before+1000000000/(u32)pace; if(next>at&&next-at<100000000){ usleep((u32)((next-at)/1000)); at=next; } before=at; } // small, in the app's pages: HarmonyOS waits with the next picture until this one was taken
   sl.lock();
-  if(visible&&root){ surface_stalled=false; surface_stalled_epoch=0; }
   bool surface_waited=false;
   while((!visible||!root)&&link.sync&&!(surface_stalled&&surface_stalled_epoch==link.epoch)&&surface_deadline){
     const u64 now=mono();
@@ -182,6 +181,7 @@ static void show(DisplayLink link,DMsg&m,size_t bytes,int*fds,int nf){
     sl.unlock(); usleep((u32)(ms*1000)); sl.lock();
   }
   if(!display_current(link)){ sl.unlock(); close_fences(fds,nf); return; }
+  if(visible&&root){ surface_stalled=false; surface_stalled_epoch=0; }
   if(!visible||!root){
     if(link.sync){
       surface_stalled=true; surface_stalled_epoch=link.epoch;
