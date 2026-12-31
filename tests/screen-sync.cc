@@ -20,9 +20,9 @@ extern "C" ssize_t screen_test_sendmsg(int,const msghdr*h,int){
     Sent&s=sent[sent_n++];
     s.bytes=h->iov[0].n;
     s.type=s.seq=s.n=0;
-    if(s.bytes>=sizeof(DMsg)){
-        DMsg m;
-        memcpy(&m,h->iov[0].b,sizeof m);
+    if(s.bytes>=D_HEAD){
+        DMsg m={};
+        memcpy(&m,h->iov[0].b,s.bytes<sizeof m?s.bytes:sizeof m);
         s.type=m.type; s.n=m.n; s.seq=m.seq;
     }
     return (ssize_t)s.bytes;
