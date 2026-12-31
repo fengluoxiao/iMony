@@ -14,7 +14,7 @@ extern "C" int HiLogPrint(int type,int level,unsigned domain,const char*tag,cons
 enum { ST_NATIVE_BUFFER=1000453001, ST_SWAPCHAIN_IMAGE=1000453002 }; // VK_OHOS_native_buffer is not in the public headers
 struct VkNativeBufferOHOS { VkStructureType sType; const void*pNext; BufferHandle*handle; };
 #define API static VKAPI_ATTR
-static PFN_vkGetInstanceProcAddr tu_gipa; static PFN_GetPhysicalDeviceProcAddr tu_gpdpa; static PFN_vkGetDeviceProcAddr tu_gdpa; static VkInstance inst; static VkDevice dev0; static bool hps;
+static PFN_vkGetInstanceProcAddr tu_gipa; static PFN_GetPhysicalDeviceProcAddr tu_gpdpa; static PFN_vkGetDeviceProcAddr tu_gdpa; static VkInstance inst; static VkDevice dev0; static bool hps,order_access;
 static bool mali,virtio; static void*driver;
 static bool load(){ static bool ok=[]{
   int k=open("/dev/kgsl-3d0",O_RDWR|O_CLOEXEC),m=-1; if(k>=0)close(k); else { m=open("/dev/mali0",O_RDWR|O_CLOEXEC); if(m>=0)close(m); }
@@ -304,6 +304,7 @@ API void x_vkDestroyDevice(VkDevice d,const VkAllocationCallbacks*a){
     for(auto&s:release_ring){ if(s.handle&&drop)drop(d,s.handle,nullptr); s={}; }
     release_at=0;
     __atomic_store_n(&hps,false,__ATOMIC_RELEASE);
+    __atomic_store_n(&order_access,false,__ATOMIC_RELEASE);
     __atomic_store_n(&dev0,(VkDevice)VK_NULL_HANDLE,__ATOMIC_RELEASE);
     release_lock.unlock();
   }
@@ -316,7 +317,32 @@ static const VkExtensionProperties own[]={{"VK_OHOS_native_buffer",11},{"VK_OHOS
 static const char*const need[]={"VK_KHR_external_memory_fd","VK_EXT_external_memory_dma_buf","VK_EXT_image_drm_format_modifier","VK_KHR_external_semaphore_fd","VK_KHR_external_fence_fd"};
 static const char foreign_queue[]="VK_EXT_queue_family_foreign";
 static const char push_descriptor[]="VK_KHR_push_descriptor";
+// ARM and EXT are aliases for the same feature and pipeline bit; enable only the advertised alias.
+static const char order_ext[]="VK_EXT_rasterization_order_attachment_access";
+static const char order_arm[]="VK_ARM_rasterization_order_attachment_access";
 static bool ext_has(const VkExtensionProperties*e,u32 n,const char*name){ for(u32 i=0;i<n;i++)if(!strcmp(e[i].extensionName,name))return true; return false; }
+static bool name_has(const char*const*e,u32 n,const char*name){ for(u32 i=0;e&&i<n;i++)if(!strcmp(e[i],name))return true; return false; }
+static const char*order_extension(const VkDeviceCreateInfo*c,const VkExtensionProperties*e,u32 n){
+  if(name_has(c->ppEnabledExtensionNames,c->enabledExtensionCount,order_ext))return ext_has(e,n,order_ext)?order_ext:nullptr;
+  if(name_has(c->ppEnabledExtensionNames,c->enabledExtensionCount,order_arm))return ext_has(e,n,order_arm)?order_arm:nullptr;
+  if(ext_has(e,n,order_ext))return order_ext;
+  if(ext_has(e,n,order_arm))return order_arm;
+  return nullptr;
+}
+static const VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT*order_feature(const void*p){
+  auto*f=(const VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT*)find(p,VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT);
+  if(f)return f;
+  for(auto*s=(const VkBaseInStructure*)p;s;s=s->pNext)if(s->sType==VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2)
+    if((f=(const VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT*)find(s->pNext,VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT)))return f;
+  return nullptr;
+}
+static bool order_available(VkPhysicalDevice p){
+  auto query=I(vkGetPhysicalDeviceFeatures2); if(!query)query=(PFN_vkGetPhysicalDeviceFeatures2)I(vkGetPhysicalDeviceFeatures2KHR); if(!query)return false;
+  VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT order={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT};
+  VkPhysicalDeviceFeatures2 features={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,&order};
+  query(p,&features);
+  return order.rasterizationOrderColorAttachmentAccess==VK_TRUE;
+}
 static bool bridge_extensions(const VkExtensionProperties*e,u32 n){
   for(auto*s:need)if(!ext_has(e,n,s)){ if(virtio)LOG(6,"Venus cannot import HarmonyOS buffers: missing %{public}s",s); return false; }
   if(virtio&&!ext_has(e,n,foreign_queue)){ LOG(6,"Venus cannot import HarmonyOS buffers: missing %{public}s",foreign_queue); return false; }
@@ -371,6 +397,8 @@ API VkResult x_vkCreateDevice(VkPhysicalDevice p,const VkDeviceCreateInfo*c,cons
   r=enumerate(p,nullptr,&en,available);
   const bool bridge=r==VK_SUCCESS&&bridge_extensions(available,en);
   const bool push=r==VK_SUCCESS&&ext_has(available,en,push_descriptor);
+  const char*order=r==VK_SUCCESS?order_extension(c,available,en):nullptr;
+  const bool order_supported=order&&order_available(p);
   free(available);
   if(r)return r;
   if(!bridge||(virtio&&!bridge_sync(p)))return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -381,6 +409,13 @@ API VkResult x_vkCreateDevice(VkPhysicalDevice p,const VkDeviceCreateInfo*c,cons
   for(auto*s:need)enable(s);
   if(virtio)enable(foreign_queue);
   if(push)enable(push_descriptor);
+  VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT order_ci={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT};
+  const auto*given_order=order_feature(c->pNext);
+  const bool order_enabled=order_supported&&(given_order?given_order->rasterizationOrderColorAttachmentAccess==VK_TRUE:true);
+  if(order_enabled){
+    enable(order);
+    if(!given_order){ order_ci.pNext=(void*)k.pNext; order_ci.rasterizationOrderColorAttachmentAccess=VK_TRUE; k.pNext=&order_ci; }
+  }
   k.enabledExtensionCount=n; k.ppEnabledExtensionNames=e;
   auto create=I(vkCreateDevice); auto get=I(vkGetDeviceProcAddr);
   if(!create||!get){ free(e); return VK_ERROR_INCOMPATIBLE_DRIVER; }
@@ -396,7 +431,9 @@ API VkResult x_vkCreateDevice(VkPhysicalDevice p,const VkDeviceCreateInfo*c,cons
     VkDevice empty=VK_NULL_HANDLE;
     if(__atomic_compare_exchange_n(&dev0,&empty,*o,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED)){
       __atomic_store_n(&hps,push&&hps_dispatch(*o),__ATOMIC_RELEASE);
+      __atomic_store_n(&order_access,order_enabled,__ATOMIC_RELEASE);
       if(virtio&&!hps)LOG(4,"Venus HPS blur unavailable");
+      if(virtio&&__atomic_load_n(&order_access,__ATOMIC_ACQUIRE))LOG(4,"Venus rasterization-order attachment access enabled via %{public}s",order);
     }
     if(virtio)LOG(4,"Venus device bridge ready");
   }
@@ -406,11 +443,11 @@ API VkResult x_vkCreateDevice(VkPhysicalDevice p,const VkDeviceCreateInfo*c,cons
 #include "blur.h"
 // ---- entry points ----
 // A shader that reads the pixel it draws over (an input attachment that is also the target): DDGR counts the edges of its paths that way, triangle over triangle.
-// Huawei's GPU keeps their order by itself, others only where the pipeline asks for it; without it icons and other paths vanish.
+// Huawei's GPU keeps their order by itself, others only where the extension feature, render-pass subpass and pipeline ask for it; without it icons and other paths vanish.
 static VkShaderModule fetchers[256]; static struct Cnt{ int v; void operator++(int){ __atomic_add_fetch(&v,1,__ATOMIC_ACQ_REL); } void operator--(int){ __atomic_sub_fetch(&v,1,__ATOMIC_ACQ_REL); } operator int(){ return __atomic_load_n(&v,__ATOMIC_ACQUIRE); } } nfetch;
 API VkResult x_vkCreateShaderModule(VkDevice d,const VkShaderModuleCreateInfo*c,const VkAllocationCallbacks*a,VkShaderModule*o){ VkResult r=D(vkCreateShaderModule)(d,c,a,o); if(!r)for(size_t i=5;i+1<c->codeSize/4&&c->pCode[i]==0x20011;i+=2)if(c->pCode[i+1]==40){ for(auto&f:fetchers){ VkShaderModule z=VK_NULL_HANDLE; if(__atomic_compare_exchange_n(&f,&z,*o,false,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)){ nfetch++; break; } } break; } return r; }
 API void x_vkDestroyShaderModule(VkDevice d,VkShaderModule m,const VkAllocationCallbacks*a){ if(m&&nfetch)for(auto&f:fetchers)if(__atomic_load_n(&f,__ATOMIC_ACQUIRE)==m){ __atomic_store_n(&f,(VkShaderModule)VK_NULL_HANDLE,__ATOMIC_RELEASE); nfetch--; } D(vkDestroyShaderModule)(d,m,a); }
-API VkResult x_vkCreateGraphicsPipelines(VkDevice d,VkPipelineCache pc,u32 n,const VkGraphicsPipelineCreateInfo*ci,const VkAllocationCallbacks*a,VkPipeline*o){ if(!nfetch||n>16)return D(vkCreateGraphicsPipelines)(d,pc,n,ci,a,o); VkGraphicsPipelineCreateInfo k[16]; VkPipelineColorBlendStateCreateInfo b[16]; for(u32 i=0;i<n;i++){ k[i]=ci[i]; bool reads=false; for(u32 j=0;j<k[i].stageCount;j++)if(k[i].pStages[j].stage==VK_SHADER_STAGE_FRAGMENT_BIT&&k[i].pStages[j].module)for(auto&f:fetchers)reads|=__atomic_load_n(&f,__ATOMIC_ACQUIRE)==k[i].pStages[j].module; if(reads&&k[i].pColorBlendState){ b[i]=*k[i].pColorBlendState; b[i].flags|=VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT; k[i].pColorBlendState=&b[i]; } } return D(vkCreateGraphicsPipelines)(d,pc,n,k,a,o); }
+API VkResult x_vkCreateGraphicsPipelines(VkDevice d,VkPipelineCache pc,u32 n,const VkGraphicsPipelineCreateInfo*ci,const VkAllocationCallbacks*a,VkPipeline*o){ if(d!=__atomic_load_n(&dev0,__ATOMIC_ACQUIRE)||!__atomic_load_n(&order_access,__ATOMIC_ACQUIRE)||!nfetch||n>16)return D(vkCreateGraphicsPipelines)(d,pc,n,ci,a,o); VkGraphicsPipelineCreateInfo k[16]; VkPipelineColorBlendStateCreateInfo b[16]; for(u32 i=0;i<n;i++){ k[i]=ci[i]; bool reads=false; for(u32 j=0;j<k[i].stageCount;j++)if(k[i].pStages[j].stage==VK_SHADER_STAGE_FRAGMENT_BIT&&k[i].pStages[j].module)for(auto&f:fetchers)reads|=__atomic_load_n(&f,__ATOMIC_ACQUIRE)==k[i].pStages[j].module; if(k[i].renderPass&&reads&&k[i].pColorBlendState&&k[i].pColorBlendState->attachmentCount){ b[i]=*k[i].pColorBlendState; b[i].flags|=VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT; k[i].pColorBlendState=&b[i]; } } return D(vkCreateGraphicsPipelines)(d,pc,n,k,a,o); }
 
 // Smaller and smaller copies of a picture (its mip levels): DDGR halves the sides until both are 0, although a side is never less than 1. For a picture of 150 x 1250 the ninth level is asked for as 0 x 4.
 // Turnip takes the last column to be 0-1, the GPU writes 16384 pixels a row far behind the picture and hangs, and with it HarmonyOS' whole screen (the clock's list did it). A side of 0 becomes 1; what cannot be put right is left out.

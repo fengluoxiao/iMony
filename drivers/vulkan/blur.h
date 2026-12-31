@@ -32,8 +32,29 @@ API void x_vkGetBlurImageSizeHUAWEI(VkDevice,const HpsSize*i,VkRect2D*o){ if(!o)
 // ---- what is known of the render passes, and of the pass each command buffer is in ----
 struct Pass { VkRenderPass h; VkDevice d; VkSampleCountFlagBits samples; u32 colors; VkPipeline pipe; Pass*next; }; static Pass*passes[256]; static Lock passl; static u32 pslot(u64 h){ return (h>>4^h>>12)&255; }
 static void pass_add(VkDevice d,VkRenderPass h,VkSampleCountFlagBits s,u32 n){ Pass*p=(Pass*)calloc(1,sizeof(Pass)); p->h=h; p->d=d; p->samples=s; p->colors=n<8?n:8; passl.lock(); p->next=passes[pslot((u64)h)]; passes[pslot((u64)h)]=p; passl.unlock(); }
-API VkResult x_vkCreateRenderPass(VkDevice d,const VkRenderPassCreateInfo*c,const VkAllocationCallbacks*a,VkRenderPass*o){ VkResult r=D(vkCreateRenderPass)(d,c,a,o); if(!r&&c->pSubpasses[0].colorAttachmentCount&&c->pSubpasses[0].pColorAttachments[0].attachment!=VK_ATTACHMENT_UNUSED)pass_add(d,*o,c->pAttachments[c->pSubpasses[0].pColorAttachments[0].attachment].samples,c->pSubpasses[0].colorAttachmentCount); return r; }
-API VkResult x_vkCreateRenderPass2(VkDevice d,const VkRenderPassCreateInfo2*c,const VkAllocationCallbacks*a,VkRenderPass*o){ auto create=D(vkCreateRenderPass2); if(!create)create=(PFN_vkCreateRenderPass2)D(vkCreateRenderPass2KHR); if(!create)return VK_ERROR_FEATURE_NOT_PRESENT; VkResult r=create(d,c,a,o); if(!r&&c->pSubpasses[0].colorAttachmentCount&&c->pSubpasses[0].pColorAttachments[0].attachment!=VK_ATTACHMENT_UNUSED)pass_add(d,*o,c->pAttachments[c->pSubpasses[0].pColorAttachments[0].attachment].samples,c->pSubpasses[0].colorAttachmentCount); return r; }
+API VkResult x_vkCreateRenderPass(VkDevice d,const VkRenderPassCreateInfo*c,const VkAllocationCallbacks*a,VkRenderPass*o){
+  VkRenderPassCreateInfo k=*c; VkSubpassDescription*s=nullptr;
+  if(d==__atomic_load_n(&dev0,__ATOMIC_ACQUIRE)&&__atomic_load_n(&order_access,__ATOMIC_ACQUIRE)&&k.subpassCount){
+    s=(VkSubpassDescription*)malloc(k.subpassCount*sizeof *s); if(!s)return VK_ERROR_OUT_OF_HOST_MEMORY;
+    memcpy(s,k.pSubpasses,k.subpassCount*sizeof *s);
+    for(u32 i=0;i<k.subpassCount;i++)s[i].flags|=VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT;
+    k.pSubpasses=s;
+  }
+  VkResult r=D(vkCreateRenderPass)(d,&k,a,o); free(s);
+  if(!r&&c->pSubpasses[0].colorAttachmentCount&&c->pSubpasses[0].pColorAttachments[0].attachment!=VK_ATTACHMENT_UNUSED)pass_add(d,*o,c->pAttachments[c->pSubpasses[0].pColorAttachments[0].attachment].samples,c->pSubpasses[0].colorAttachmentCount); return r;
+}
+API VkResult x_vkCreateRenderPass2(VkDevice d,const VkRenderPassCreateInfo2*c,const VkAllocationCallbacks*a,VkRenderPass*o){
+  auto create=D(vkCreateRenderPass2); if(!create)create=(PFN_vkCreateRenderPass2)D(vkCreateRenderPass2KHR); if(!create)return VK_ERROR_FEATURE_NOT_PRESENT;
+  VkRenderPassCreateInfo2 k=*c; VkSubpassDescription2*s=nullptr;
+  if(d==__atomic_load_n(&dev0,__ATOMIC_ACQUIRE)&&__atomic_load_n(&order_access,__ATOMIC_ACQUIRE)&&k.subpassCount){
+    s=(VkSubpassDescription2*)malloc(k.subpassCount*sizeof *s); if(!s)return VK_ERROR_OUT_OF_HOST_MEMORY;
+    memcpy(s,k.pSubpasses,k.subpassCount*sizeof *s);
+    for(u32 i=0;i<k.subpassCount;i++)s[i].flags|=VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT;
+    k.pSubpasses=s;
+  }
+  VkResult r=create(d,&k,a,o); free(s);
+  if(!r&&c->pSubpasses[0].colorAttachmentCount&&c->pSubpasses[0].pColorAttachments[0].attachment!=VK_ATTACHMENT_UNUSED)pass_add(d,*o,c->pAttachments[c->pSubpasses[0].pColorAttachments[0].attachment].samples,c->pSubpasses[0].colorAttachmentCount); return r;
+}
 API void x_vkDestroyRenderPass(VkDevice d,VkRenderPass h,const VkAllocationCallbacks*a){ Pass*q=nullptr; passl.lock(); for(Pass**p=&passes[pslot((u64)h)];*p;p=&(*p)->next)if((*p)->h==h){ q=*p; *p=q->next; break; } passl.unlock(); if(q){ if(q->pipe)D(vkDestroyPipeline)(d,q->pipe,nullptr); free(q); } D(vkDestroyRenderPass)(d,h,a); }
 // what a command buffer has set, to be put back after the blur. Slots are found by the buffer's address, eight are tried: several threads record at the same time, and a slot taken from another one would lose its blur (the background of a panel then missing for a picture)
 struct Cmd { VkCommandBuffer c; VkRenderPassBeginInfo b; VkClearValue clear[8]; VkRenderPassAttachmentBeginInfo at; VkImageView views[8]; VkPipeline pipe; VkViewport vp; VkRect2D sc; bool has_vp,has_sc; int npush; struct { VkPipelineLayout l; VkShaderStageFlags f; u32 o,n; u8 v[64]; } push[12]; Binds<VkPipelineLayout,VkDescriptorSet> sets; }; static Cmd cmds[512];
