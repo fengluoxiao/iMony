@@ -16,6 +16,90 @@ static constexpr VkImageUsageFlags image_usage=VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMA
 using AcquireImageOHOS=VkResult(VKAPI_PTR*)(VkDevice,VkImage,int32_t,VkSemaphore,VkFence);
 using ReleaseImageOHOS=VkResult(VKAPI_PTR*)(VkQueue,u32,const VkSemaphore*,VkImage,int32_t*);
 
+struct NativeBufferConfig {
+  int32_t width,height,format,usage,stride;
+};
+
+struct NativeBuffer {
+  using Alloc=OH_NativeBuffer*(*)(const NativeBufferConfig*);
+  using GetHandle=const BufferHandle*(*)(const OH_NativeBuffer*);
+  using Map=int32_t(*)(OH_NativeBuffer*,void**);
+  using Unmap=int32_t(*)(OH_NativeBuffer*);
+  using Unreference=int32_t(*)(OH_NativeBuffer*);
+
+  void*library=nullptr;
+  OH_NativeBuffer*buffer=nullptr;
+  const BufferHandle*handle=nullptr;
+  Alloc alloc=nullptr;
+  GetHandle get_handle=nullptr;
+  Map map_fn=nullptr;
+  Unmap unmap_fn=nullptr;
+  Unreference unreference=nullptr;
+  bool mapped=false;
+
+  ~NativeBuffer(){
+    if(mapped&&unmap_fn)unmap_fn(buffer);
+    if(buffer&&unreference)unreference(buffer);
+    if(library)dlclose(library);
+  }
+
+  bool open(){
+    static const char*const names[]={
+      "libnative_buffer.so","libnative_buffer.z.so","libsurface.z.so",
+      "/system/lib64/libnative_buffer.so","/system/lib64/libnative_buffer.z.so",
+      "/system/lib64/libsurface.z.so"
+    };
+    for(auto name:names){
+      void*library_candidate=dlopen(name,RTLD_NOW|RTLD_LOCAL);
+      if(!library_candidate)continue;
+      auto alloc_candidate=(Alloc)dlsym(library_candidate,"OH_NativeBuffer_Alloc");
+      auto handle_candidate=(GetHandle)dlsym(library_candidate,"OH_NativeBuffer_GetBufferHandle");
+      auto map_candidate=(Map)dlsym(library_candidate,"OH_NativeBuffer_Map");
+      auto unmap_candidate=(Unmap)dlsym(library_candidate,"OH_NativeBuffer_Unmap");
+      auto unref_candidate=(Unreference)dlsym(library_candidate,"OH_NativeBuffer_Unreference");
+      if(alloc_candidate&&handle_candidate&&map_candidate&&unmap_candidate&&unref_candidate){
+        library=library_candidate; alloc=alloc_candidate; get_handle=handle_candidate;
+        map_fn=map_candidate; unmap_fn=unmap_candidate; unreference=unref_candidate;
+        printf("OH_NativeBuffer library: %s\n",name);
+        return true;
+      }
+      dlclose(library_candidate);
+    }
+    puts("FAIL: no OH_NativeBuffer library exports Alloc/GetBufferHandle/Map/Unmap/Unreference");
+    return false;
+  }
+
+  bool allocate(){
+    const NativeBufferConfig config{width,height,format,0xb,0};
+    buffer=alloc(&config);
+    if(!buffer){ puts("FAIL: OH_NativeBuffer_Alloc returned null"); return false; }
+    handle=get_handle(buffer);
+    if(!handle||handle->fd<0||handle->width!=width||handle->height!=height||
+       handle->format!=format||handle->stride<(int)width*4||
+       handle->size<handle->stride*(int)height){
+      printf("FAIL: OH_NativeBuffer_GetBufferHandle returned invalid geometry\n");
+      return false;
+    }
+    printf("OH_NativeBuffer: fd=%d size=%d %dx%d stride=%d format=%d usage=%#llx\n",
+      handle->fd,handle->size,handle->width,handle->height,handle->stride,
+      handle->format,(unsigned long long)handle->usage);
+    return true;
+  }
+
+  bool write(const u8 pixel[4],const char*label){
+    void*address=nullptr;
+    if(map_fn(buffer,&address)||!address){ puts("FAIL: OH_NativeBuffer_Map failed"); return false; }
+    mapped=true;
+    for(int y=0;y<handle->height;y++)for(int x=0;x<handle->width;x++)
+      memcpy((u8*)address+(u64)y*handle->stride+(u64)x*4,pixel,4);
+    int r=unmap_fn(buffer);
+    mapped=false;
+    if(r){ printf("FAIL: OH_NativeBuffer_Unmap after %s: %d\n",label,r); return false; }
+    printf("OH_NativeBuffer CPU write: %s\n",label);
+    return true;
+  }
+};
+
 static bool vk_ok(const char*call,VkResult r){ printf("%s: VkResult=%d\n",call,r); return r==VK_SUCCESS; }
 static void timeout(int){ static const char message[]="FAIL: guest smoke timed out in the last reported step\n"; write(STDERR_FILENO,message,sizeof message-1); _exit(124); }
 
@@ -76,26 +160,35 @@ static bool wait_release_fd(int fd){
   return ready==1&&(p.revents&POLLIN)&&!(p.revents&(POLLERR|POLLNVAL|POLLHUP));
 }
 
-static bool readback(int fd){
+static bool pixels_match(const u8*base,u64 pitch,const u8 expected[4],const char*label){
+  bool match=true;
+  for(u32 y=0;y<height&&match;y++)for(u32 x=0;x<width;x++){
+    const u8*pixel=base+y*pitch+x*4;
+    if(memcmp(pixel,expected,4)){
+      printf("FAIL: %s at %u,%u: %u %u %u %u, expected %u %u %u %u\n",label,x,y,
+        (u32)pixel[0],(u32)pixel[1],(u32)pixel[2],(u32)pixel[3],
+        (u32)expected[0],(u32)expected[1],(u32)expected[2],(u32)expected[3]);
+      match=false; break;
+    }
+  }
+  return match;
+}
+
+static bool readback(int fd,const u8 expected[4],const char*label){
   void*p=mmap(nullptr,stride*height,PROT_READ,MAP_SHARED,fd,0);
   if(p==MAP_FAILED){ printf("FAIL: dma-buf readback mmap: %s\n",strerror(errno)); return false; }
   dma_buf_sync sync={DMA_BUF_SYNC_START|DMA_BUF_SYNC_READ};
   int r; do r=ioctl(fd,DMA_BUF_IOCTL_SYNC,&sync); while(r<0&&errno==EINTR);
   if(r<0&&errno!=ENOTTY&&errno!=EINVAL){ printf("FAIL: begin dma-buf CPU readback: %s\n",strerror(errno)); munmap(p,stride*height); return false; }
   const bool synced=r==0;
-  const u8 expected[]={255,0,0,255}; const u8*base=(const u8*)p;
-  bool match=true;
-  for(u32 y=0;y<height&&match;y++)for(u32 x=0;x<width;x++){
-    const u8*pixel=base+y*stride+x*4;
-    if(memcmp(pixel,expected,4)){ printf("FAIL: readback at %u,%u: %u %u %u %u, expected 255 0 0 255\n",x,y,(u32)pixel[0],(u32)pixel[1],(u32)pixel[2],(u32)pixel[3]); match=false; break; }
-  }
+  bool match=pixels_match((const u8*)p,stride,expected,label);
   if(synced){
     sync.flags=DMA_BUF_SYNC_END|DMA_BUF_SYNC_READ;
     do r=ioctl(fd,DMA_BUF_IOCTL_SYNC,&sync); while(r<0&&errno==EINTR);
   }else r=0;
   munmap(p,stride*height);
   if(r<0){ printf("FAIL: end dma-buf CPU access: %s\n",strerror(errno)); return false; }
-  if(match)puts("CPU readback: all pixels match the GPU clear");
+  if(match)printf("CPU readback: %s pixels match\n",label);
   return match;
 }
 
@@ -130,6 +223,10 @@ struct Vulkan {
   VkDevice device=VK_NULL_HANDLE;
   VkCommandPool pool=VK_NULL_HANDLE;
   VkImage image=VK_NULL_HANDLE;
+  VkImage native_image=VK_NULL_HANDLE;
+  VkDeviceMemory native_memory=VK_NULL_HANDLE;
+  VkImage readback_image=VK_NULL_HANDLE;
+  VkDeviceMemory readback_memory=VK_NULL_HANDLE;
   VkFence fence=VK_NULL_HANDLE;
   VkSemaphore sem[3]={};
   bool pending=false;
@@ -142,6 +239,10 @@ struct Vulkan {
       if(fence)if(auto f=(PFN_vkDestroyFence)gd(device,"vkDestroyFence"))f(device,fence,nullptr);
       if(pool)if(auto f=(PFN_vkDestroyCommandPool)gd(device,"vkDestroyCommandPool"))f(device,pool,nullptr);
       if(image)if(auto f=(PFN_vkDestroyImage)gd(device,"vkDestroyImage"))f(device,image,nullptr);
+      if(native_image)if(auto f=(PFN_vkDestroyImage)gd(device,"vkDestroyImage"))f(device,native_image,nullptr);
+      if(native_memory)if(auto f=(PFN_vkFreeMemory)gd(device,"vkFreeMemory"))f(device,native_memory,nullptr);
+      if(readback_image)if(auto f=(PFN_vkDestroyImage)gd(device,"vkDestroyImage"))f(device,readback_image,nullptr);
+      if(readback_memory)if(auto f=(PFN_vkFreeMemory)gd(device,"vkFreeMemory"))f(device,readback_memory,nullptr);
       if(auto f=(PFN_vkDestroyDevice)gd(device,"vkDestroyDevice"))f(device,nullptr);
     }
     if(instance)if(auto f=(PFN_vkDestroyInstance)gi(instance,"vkDestroyInstance"))f(instance,nullptr);
@@ -162,6 +263,7 @@ static int run(){
   printf("Venus ICD file: %s\n",access("/vendor/lib64/passthrough/vulkan.venus.so",R_OK)?strerror(errno):"readable");
 
   ScreenBuffer screen;
+  NativeBuffer native;
   Vulkan v;
   v.loader=dlopen("libvulkan.so",RTLD_NOW|RTLD_LOCAL);
   if(!v.loader)v.loader=dlopen("/system/lib64/ndk/libvulkan.so",RTLD_NOW|RTLD_LOCAL);
@@ -337,18 +439,229 @@ static int run(){
   TRY("vkWaitForFences(clear)",vkWaitForFences(v.device,1,&v.fence,VK_TRUE,2000000000ull));
   TRY("vkQueueWaitIdle(release)",vkQueueWaitIdle(queue));
   v.pending=false;
-  if(!readback(screen.fd)||!drm)return 1;
-  if(!native_sync||!real_acquire||!real_release)return 2;
+  const u8 red[]={255,0,0,255};
+  if(!readback(screen.fd,red,"screen GPU clear")||!drm)return 1;
+  const bool first_frame_complete=native_sync&&real_acquire&&real_release;
+
+  puts("Allocating a real OH_NativeBuffer for cached-shadow refresh coverage");
+  if(!native.open()||!native.allocate())return 1;
+  DEVICE(vkGetImageMemoryRequirements);
+  DEVICE(vkAllocateMemory);
+  DEVICE(vkBindImageMemory);
+  DEVICE(vkMapMemory);
+  DEVICE(vkUnmapMemory);
+  DEVICE(vkFlushMappedMemoryRanges);
+  DEVICE(vkInvalidateMappedMemoryRanges);
+  DEVICE(vkCmdCopyImage);
+  INSTANCE(vkGetPhysicalDeviceMemoryProperties);
+  VkPhysicalDeviceMemoryProperties memory_props={};
+  vkGetPhysicalDeviceMemoryProperties(physical,&memory_props);
+
+  VkExternalMemoryImageCreateInfo native_external={VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+    nullptr,VK_EXTERNAL_MEMORY_HANDLE_TYPE_OH_NATIVE_BUFFER_BIT_OHOS};
+  VkImageCreateInfo native_ci={VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,&native_external,0,
+    VK_IMAGE_TYPE_2D,rgba,{width,height,1},1,1,VK_SAMPLE_COUNT_1_BIT,
+    VK_IMAGE_TILING_OPTIMAL,image_usage,VK_SHARING_MODE_EXCLUSIVE,0,nullptr,
+    VK_IMAGE_LAYOUT_UNDEFINED};
+  TRY("vkCreateImage(OH_NativeBuffer refresh)",vkCreateImage(v.device,&native_ci,nullptr,&v.native_image));
+  VkMemoryRequirements native_need={};
+  vkGetImageMemoryRequirements(v.device,v.native_image,&native_need);
+  if(!native_need.memoryTypeBits){ puts("FAIL: refresh image has no memory types"); return 1; }
+  u32 native_type=32;
+  for(u32 i=0;i<memory_props.memoryTypeCount;i++)if(native_need.memoryTypeBits&(1u<<i)){
+    const VkMemoryPropertyFlags flags=memory_props.memoryTypes[i].propertyFlags;
+    if(!(flags&(VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT|VK_MEMORY_PROPERTY_PROTECTED_BIT))&&
+       (flags&(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT|VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))==
+         (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT|VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)){
+      native_type=i; break;
+    }
+  }
+  if(native_type==32)native_type=(u32)__builtin_ctz(native_need.memoryTypeBits);
+  VkMemoryDedicatedAllocateInfo native_dedicated={VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+    nullptr,v.native_image,VK_NULL_HANDLE};
+  VkImportNativeBufferInfoOHOS native_import={VK_STRUCTURE_TYPE_IMPORT_NATIVE_BUFFER_INFO_OHOS,
+    &native_dedicated,native.buffer};
+  VkMemoryAllocateInfo native_allocate={VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+    &native_import,native_need.size,native_type};
+  TRY("vkAllocateMemory(OH_NativeBuffer import)",
+    vkAllocateMemory(v.device,&native_allocate,nullptr,&v.native_memory));
+  TRY("vkBindImageMemory(OH_NativeBuffer shadow)",
+    vkBindImageMemory(v.device,v.native_image,v.native_memory,0));
+
+  // A host-visible destination makes the GPU copy an independent check of the
+  // cached shadow, rather than rereading the dma-buf that the CPU just wrote.
+  VkImageCreateInfo read_ci={VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,nullptr,0,
+    VK_IMAGE_TYPE_2D,rgba,{width,height,1},1,1,VK_SAMPLE_COUNT_1_BIT,
+    VK_IMAGE_TILING_LINEAR,VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+    VK_SHARING_MODE_EXCLUSIVE,0,nullptr,VK_IMAGE_LAYOUT_PREINITIALIZED};
+  TRY("vkCreateImage(host-visible refresh readback)",vkCreateImage(v.device,&read_ci,nullptr,&v.readback_image));
+  VkMemoryRequirements read_need={};
+  vkGetImageMemoryRequirements(v.device,v.readback_image,&read_need);
+  if(!read_need.memoryTypeBits){ puts("FAIL: refresh readback image has no memory types"); return 1; }
+  u32 read_type=32,read_score=0;
+  for(u32 i=0;i<memory_props.memoryTypeCount;i++){
+    if(!(read_need.memoryTypeBits&(1u<<i)))continue;
+    const VkMemoryPropertyFlags flags=memory_props.memoryTypes[i].propertyFlags;
+    if((flags&(VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT|VK_MEMORY_PROPERTY_PROTECTED_BIT))||
+       !(flags&VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))continue;
+    const u32 score=1u+((flags&VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)?2u:0u)+
+      ((flags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)?4u:0u);
+    if(score>read_score){ read_score=score; read_type=i; }
+  }
+  if(read_type==32){ puts("FAIL: no host-visible memory type for refresh readback image"); return 1; }
+  VkMemoryAllocateInfo read_allocate={VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,nullptr,read_need.size,read_type};
+  TRY("vkAllocateMemory(refresh readback)",vkAllocateMemory(v.device,&read_allocate,nullptr,&v.readback_memory));
+  TRY("vkBindImageMemory(refresh readback)",vkBindImageMemory(v.device,v.readback_image,v.readback_memory,0));
+  VkImageSubresource read_plane={VK_IMAGE_ASPECT_COLOR_BIT,0,0};
+  VkSubresourceLayout read_layout={};
+  vkGetImageSubresourceLayout(v.device,v.readback_image,&read_plane,&read_layout);
+  const u64 read_used=(u64)(height-1)*read_layout.rowPitch+(u64)width*4;
+  printf("Refresh readback image: rowPitch=%llu offset=%llu size=%llu\n",
+    (unsigned long long)read_layout.rowPitch,(unsigned long long)read_layout.offset,
+    (unsigned long long)read_layout.size);
+  if(read_layout.rowPitch<(u64)width*4||read_layout.size<read_used||
+     read_layout.offset+read_used>read_need.size){
+    puts("FAIL: refresh readback image layout is too small for RGBA8"); return 1;
+  }
+  void*read_map=nullptr;
+  TRY("vkMapMemory(refresh readback sentinel)",
+    vkMapMemory(v.device,v.readback_memory,0,VK_WHOLE_SIZE,0,&read_map));
+  memset(read_map,0x5a,(size_t)read_need.size);
+  VkMappedMemoryRange mapped_range={VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,nullptr,
+    v.readback_memory,0,VK_WHOLE_SIZE};
+  VkResult read_flush=vkFlushMappedMemoryRanges(v.device,1,&mapped_range);
+  vkUnmapMemory(v.device,v.readback_memory);
+  if(!vk_ok("vkFlushMappedMemoryRanges(refresh sentinel)",read_flush))return 1;
+
+  // First use leaves the cached shadow red and clears its pending bit.
+  VkCommandBufferAllocateInfo clear_ai={VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+    nullptr,v.pool,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1};
+  VkCommandBuffer clear_cb=VK_NULL_HANDLE;
+  TRY("vkAllocateCommandBuffers(refresh clear)",vkAllocateCommandBuffers(v.device,&clear_ai,&clear_cb));
+  TRY("vkBeginCommandBuffer(refresh clear)",vkBeginCommandBuffer(clear_cb,&begin));
+  VkImageSubresourceRange refresh_range={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
+  VkImageMemoryBarrier refresh_barrier={VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,nullptr,
+    0,VK_ACCESS_TRANSFER_WRITE_BIT,VK_IMAGE_LAYOUT_UNDEFINED,
+    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_QUEUE_FAMILY_FOREIGN_EXT,family,
+    v.native_image,refresh_range};
+  vkCmdPipelineBarrier(clear_cb,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+    VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&refresh_barrier);
+  VkClearColorValue clear_red={{1,0,0,1}};
+  vkCmdClearColorImage(clear_cb,v.native_image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    &clear_red,1,&refresh_range);
+  refresh_barrier={VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,nullptr,
+    VK_ACCESS_TRANSFER_WRITE_BIT,0,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    VK_IMAGE_LAYOUT_GENERAL,family,VK_QUEUE_FAMILY_FOREIGN_EXT,
+    v.native_image,refresh_range};
+  vkCmdPipelineBarrier(clear_cb,VK_PIPELINE_STAGE_TRANSFER_BIT,
+    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,0,0,nullptr,0,nullptr,1,&refresh_barrier);
+  TRY("vkEndCommandBuffer(refresh clear)",vkEndCommandBuffer(clear_cb));
+  TRY("vkResetFences(refresh clear)",vkResetFences(v.device,1,&v.fence));
+  VkSubmitInfo clear_submit={VK_STRUCTURE_TYPE_SUBMIT_INFO,nullptr,0,nullptr,nullptr,1,&clear_cb,0,nullptr};
+  TRY("vkQueueSubmit(refresh clear)",vkQueueSubmit(queue,1,&clear_submit,v.fence));
+  v.pending=true;
+  TRY("vkWaitForFences(refresh clear)",vkWaitForFences(v.device,1,&v.fence,VK_TRUE,2000000000ull));
+  TRY("vkQueueWaitIdle(refresh clear)",vkQueueWaitIdle(queue));
+  v.pending=false;
+
+  const u8 green[]={0,255,0,255};
+  if(!native.write(green,"second frame"))return 1;
+  auto get_properties=(PFN_vkGetNativeBufferPropertiesOHOS)v.gd(v.device,"vkGetNativeBufferPropertiesOHOS");
+  if(!get_properties){ puts("FAIL: vkGetNativeBufferPropertiesOHOS is unavailable"); return 1; }
+  VkDeviceSize expected_size=0;
+  u32 expected_types=0,expected_features=0;
+  VkFormat expected_format=VK_FORMAT_UNDEFINED;
+  const u64 query_start=now();
+  for(u32 i=0;i<16;i++){
+    VkNativeBufferFormatPropertiesOHOS format_props={};
+    format_props.sType=VK_STRUCTURE_TYPE_NATIVE_BUFFER_FORMAT_PROPERTIES_OHOS;
+    VkNativeBufferPropertiesOHOS props={VK_STRUCTURE_TYPE_NATIVE_BUFFER_PROPERTIES_OHOS,&format_props};
+    VkResult qr=get_properties(v.device,native.buffer,&props);
+    if(!vk_ok("vkGetNativeBufferPropertiesOHOS(refresh)",qr))return 1;
+    if(props.allocationSize<(VkDeviceSize)native.handle->size||!props.memoryTypeBits||
+       format_props.format!=rgba||
+       format_props.externalFormat||!(format_props.formatFeatures&VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)){
+      printf("FAIL: refresh property query returned size=%llu types=%#x format=%d external=%llu features=%#x\n",
+        (unsigned long long)props.allocationSize,props.memoryTypeBits,
+        (int)format_props.format,(unsigned long long)format_props.externalFormat,
+        format_props.formatFeatures);
+      return 1;
+    }
+    if(!i){
+      expected_size=props.allocationSize; expected_types=props.memoryTypeBits;
+      expected_format=format_props.format; expected_features=format_props.formatFeatures;
+    }else if(props.allocationSize!=expected_size||props.memoryTypeBits!=expected_types||
+             format_props.format!=expected_format||format_props.externalFormat||
+             format_props.formatFeatures!=expected_features){
+      puts("FAIL: repeated vkGetNativeBufferPropertiesOHOS results changed"); return 1;
+    }
+  }
+  printf("vkGetNativeBufferPropertiesOHOS: 16 stable queries in %llu ms (size=%llu types=%#x)\n",
+    (unsigned long long)((now()-query_start)/1000000),
+    (unsigned long long)expected_size,expected_types);
+
+  // No vkAcquireImageOHOS here: the property query must invalidate the cached
+  // shadow, and the next submit must upload the CPU-written second frame.
+  VkCommandBuffer copy_cb=VK_NULL_HANDLE;
+  TRY("vkAllocateCommandBuffers(refresh copy)",vkAllocateCommandBuffers(v.device,&clear_ai,&copy_cb));
+  TRY("vkBeginCommandBuffer(refresh copy)",vkBeginCommandBuffer(copy_cb,&begin));
+  refresh_barrier={VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,nullptr,0,
+    VK_ACCESS_TRANSFER_READ_BIT,VK_IMAGE_LAYOUT_GENERAL,
+    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_QUEUE_FAMILY_FOREIGN_EXT,family,
+    v.native_image,refresh_range};
+  vkCmdPipelineBarrier(copy_cb,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+    VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&refresh_barrier);
+  refresh_barrier={VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,nullptr,
+    VK_ACCESS_HOST_WRITE_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
+    VK_IMAGE_LAYOUT_PREINITIALIZED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    family,family,v.readback_image,refresh_range};
+  vkCmdPipelineBarrier(copy_cb,VK_PIPELINE_STAGE_HOST_BIT,
+    VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&refresh_barrier);
+  VkImageCopy copy_region={{VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},{0,0,0},
+    {VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},{0,0,0},{width,height,1}};
+  vkCmdCopyImage(copy_cb,v.native_image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    v.readback_image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&copy_region);
+  refresh_barrier={VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,nullptr,
+    VK_ACCESS_TRANSFER_READ_BIT,0,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    VK_IMAGE_LAYOUT_GENERAL,family,VK_QUEUE_FAMILY_FOREIGN_EXT,
+    v.native_image,refresh_range};
+  vkCmdPipelineBarrier(copy_cb,VK_PIPELINE_STAGE_TRANSFER_BIT,
+    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,0,0,nullptr,0,nullptr,1,&refresh_barrier);
+  refresh_barrier={VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,nullptr,
+    VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_HOST_READ_BIT,
+    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL,
+    family,family,v.readback_image,refresh_range};
+  vkCmdPipelineBarrier(copy_cb,VK_PIPELINE_STAGE_TRANSFER_BIT,
+    VK_PIPELINE_STAGE_HOST_BIT,0,0,nullptr,0,nullptr,1,&refresh_barrier);
+  TRY("vkEndCommandBuffer(refresh copy)",vkEndCommandBuffer(copy_cb));
+  TRY("vkResetFences(refresh copy)",vkResetFences(v.device,1,&v.fence));
+  VkSubmitInfo copy_submit={VK_STRUCTURE_TYPE_SUBMIT_INFO,nullptr,0,nullptr,nullptr,1,&copy_cb,0,nullptr};
+  TRY("vkQueueSubmit(refresh copy)",vkQueueSubmit(queue,1,&copy_submit,v.fence));
+  v.pending=true;
+  TRY("vkWaitForFences(refresh copy)",vkWaitForFences(v.device,1,&v.fence,VK_TRUE,2000000000ull));
+  TRY("vkQueueWaitIdle(refresh copy)",vkQueueWaitIdle(queue));
+  v.pending=false;
+
+  read_map=nullptr;
+  TRY("vkMapMemory(refresh readback)",vkMapMemory(v.device,v.readback_memory,0,VK_WHOLE_SIZE,0,&read_map));
+  VkResult read_invalidate=vkInvalidateMappedMemoryRanges(v.device,1,&mapped_range);
+  const bool refreshed=!read_invalidate&&pixels_match((const u8*)read_map+read_layout.offset,
+    read_layout.rowPitch,green,"Vulkan GPU copy after property query");
+  vkUnmapMemory(v.device,v.readback_memory);
+  if(!vk_ok("vkInvalidateMappedMemoryRanges(refresh readback)",read_invalidate))return 1;
+  if(!refreshed)return 1;
+  puts("PASS: property query refreshed the cached Venus shadow without vkAcquireImageOHOS");
+  if(!first_frame_complete)return 2;
   return 0;
 }
 
 int main(){
   setvbuf(stdout,nullptr,_IONBF,0);
-  signal(SIGALRM,timeout); alarm(15); // Main.command() has a 20-second limit.
+  signal(SIGALRM,timeout); alarm(18); // Main.command() has a 20-second limit.
   setenv("VK_LOADER_DEBUG","error,warn,driver",0);
   setenv("VN_DEBUG","init",0);
   int r=run(); alarm(0);
-  if(r==0)puts("PASS: guest Venus imported a screen buffer and completed the OHOS sync_file and GPU handoff; presentation not tested");
-  if(r==2)puts("INCOMPLETE: GPU work passed, but either an OHOS command or a real acquire/release sync_file was unavailable; presentation not tested");
+  if(r==0)puts("PASS: guest Venus imported a screen buffer, completed the OHOS sync_file/GPU handoff, and refreshed a cached native-buffer shadow from a property query; presentation not tested");
+  if(r==2)puts("INCOMPLETE: cached property-query refresh passed, but either an OHOS command or a real acquire/release sync_file was unavailable; presentation not tested");
   return r;
 }

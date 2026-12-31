@@ -109,7 +109,7 @@ class Tests {
         assertEquals(Fault.Kind.KILLED, of { feed(ends("samgr", "signal : 9").repeat(3)); feed("") }!!.kind); assertNull(of { feed(ends("samgr", "signal : 9").repeat(2)); feed("") })
         val g = of { driver("TU: warning: clock\nTU: error: tu_device.cc:1709: device (chip_id = 44030000, gpu_id = 6830) is unsupported (VK_ERROR_INCOMPATIBLE_DRIVER)\n") }!!; assertEquals(Fault.Kind.GPU, g.kind); assertTrue("44030000" in g.lines[0]); assertNull(of { without("x") }); assertEquals(Fault.Kind.GPU, of { feed(begins("render_service")); feed(""); without("x") }!!.kind)
         assertEquals("code 127", of { over(127, false, listOf("msh: bad root")) }!!.how); assertEquals(Fault.Kind.KILLED, of { over(137, false, emptyList()) }!!.kind); assertNull(of { over(1, true, emptyList()) }); assertEquals(Fault.Kind.CRASH, of { feed(ends("foundation", "signal : 6")); over(1, true, emptyList()) }!!.kind) }
-    @Test fun startupStopsOnRepeatedSceneBoardPanicBeforeReady() {
+    @Test fun startupStopsOnRepeatedSceneBoardPanic() {
         val line = "<6>[pid=1][PLUGIN][INFO][reboot.c:156]DoRebootPanic panic caused by reboot.panic: reboot,panic:SceneBoard exits 4times in 240000ms"
         val failed = Startup().also { it.feed(line); it.feed("") }.fault!!
         assertEquals(Fault.Kind.CRASH, failed.kind); assertEquals("SceneBoard", failed.program); assertEquals("reboot.panic", failed.how); assertTrue(failed.lines.single().contains("exits 4times"))
@@ -118,8 +118,18 @@ class Tests {
         val split = Startup().also { it.feed(line.substring(0, splitAt)); it.feed(line.substring(splitAt)); it.feed("") }.fault!!
         assertEquals("SceneBoard", split.program)
 
-        val ready = Startup().also { it.feed(reaches("launcher.ready") + line); it.feed("") }
-        assertNull(ready.fault)
+        val ready = Startup().also { it.feed(reaches("lockscreen.ready") + begins("recovery_key_service") + ends("recovery_key_service", "code : 0") + line) }
+        assertTrue(ready.up); assertNull(ready.fault)
+        ready.over(42, true, emptyList())
+        assertEquals(Fault.Kind.CRASH, ready.fault?.kind); assertEquals("SceneBoard", ready.fault?.program); assertEquals("reboot.panic", ready.fault?.how)
+    }
+    @Test fun startupDoesNotStopOnDeliberateRebootOrShutdown() {
+        for ((code, reason) in listOf(42 to "reboot", 42 to "updater", 43 to "shutdown")) {
+            val s = Startup()
+            s.feed(reaches("lockscreen.ready") + "<6>[pid=1][Init][INFO][init_reboot.c:24]ExecReboot $reason")
+            s.over(code, true, emptyList())
+            assertTrue(s.up); assertNull(s.fault, reason)
+        }
     }
     @Test fun serial() { val a = Identity.serial(Random(1)); assertEquals(16, a.length); assertFalse(Identity.wrong(Identity.SERIAL, a)); assertNotEquals(a, Identity.serial(Random(2))); assertTrue(Identity.wrong(Identity.SERIAL, "a b")); assertTrue(Identity.wrong("device.name", "x\ny")); assertFalse(Identity.wrong("device.name", "HUAWEI Pura 70 Pro+")) }
     @Test fun modem() {

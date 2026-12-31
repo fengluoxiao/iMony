@@ -20,7 +20,7 @@ class Fault(val kind: Kind, val program: String, val how: String, val lines: Lis
 class Startup {
     private val started = LinkedHashSet<String>(); private val wanted = HashSet<String>(); private val reached = HashSet<String>(); private var rest = ""; private var program = ""; private var top = 0f
     private val own = HashMap<String, Int>(); private val shot = HashMap<String, Int>()
-    /** HarmonyOS has said that it is up, or its lock screen or home screen stands: what ends after that is no matter of the start. */
+    /** HarmonyOS has said that it is up, or its lock screen or home screen stands. A later explicit panic can still end this run. */
     var up = false; private set
     /** The start cannot succeed; the first such reason. */
     var fault: Fault? = null; private set
@@ -40,7 +40,7 @@ class Startup {
         if ("All boot events are fired" in e) { up = true; return }
         mark.find(e)?.let { val n = it.groupValues[1]; reached += n; if (n == "lockscreen.ready" || n == "launcher.ready") up = true; return }
         sceneBoardPanic.find(e)?.let { x ->
-            if (!up && fault == null) {
+            if (fault == null) {
                 val line = x.value
                 val f = Fault(Fault.Kind.CRASH, "SceneBoard", "reboot.panic", listOf(line))
                 fault = f; last = f
