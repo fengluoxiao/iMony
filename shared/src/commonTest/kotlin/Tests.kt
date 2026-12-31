@@ -109,6 +109,18 @@ class Tests {
         assertEquals(Fault.Kind.KILLED, of { feed(ends("samgr", "signal : 9").repeat(3)); feed("") }!!.kind); assertNull(of { feed(ends("samgr", "signal : 9").repeat(2)); feed("") })
         val g = of { driver("TU: warning: clock\nTU: error: tu_device.cc:1709: device (chip_id = 44030000, gpu_id = 6830) is unsupported (VK_ERROR_INCOMPATIBLE_DRIVER)\n") }!!; assertEquals(Fault.Kind.GPU, g.kind); assertTrue("44030000" in g.lines[0]); assertNull(of { without("x") }); assertEquals(Fault.Kind.GPU, of { feed(begins("render_service")); feed(""); without("x") }!!.kind)
         assertEquals("code 127", of { over(127, false, listOf("msh: bad root")) }!!.how); assertEquals(Fault.Kind.KILLED, of { over(137, false, emptyList()) }!!.kind); assertNull(of { over(1, true, emptyList()) }); assertEquals(Fault.Kind.CRASH, of { feed(ends("foundation", "signal : 6")); over(1, true, emptyList()) }!!.kind) }
+    @Test fun startupStopsOnRepeatedSceneBoardPanicBeforeReady() {
+        val line = "<6>[pid=1][PLUGIN][INFO][reboot.c:156]DoRebootPanic panic caused by reboot.panic: reboot,panic:SceneBoard exits 4times in 240000ms"
+        val failed = Startup().also { it.feed(line); it.feed("") }.fault!!
+        assertEquals(Fault.Kind.CRASH, failed.kind); assertEquals("SceneBoard", failed.program); assertEquals("reboot.panic", failed.how); assertTrue(failed.lines.single().contains("exits 4times"))
+
+        val splitAt = line.indexOf("SceneBoard") + 8
+        val split = Startup().also { it.feed(line.substring(0, splitAt)); it.feed(line.substring(splitAt)); it.feed("") }.fault!!
+        assertEquals("SceneBoard", split.program)
+
+        val ready = Startup().also { it.feed(reaches("launcher.ready") + line); it.feed("") }
+        assertNull(ready.fault)
+    }
     @Test fun serial() { val a = Identity.serial(Random(1)); assertEquals(16, a.length); assertFalse(Identity.wrong(Identity.SERIAL, a)); assertNotEquals(a, Identity.serial(Random(2))); assertTrue(Identity.wrong(Identity.SERIAL, "a b")); assertTrue(Identity.wrong("device.name", "x\ny")); assertFalse(Identity.wrong("device.name", "HUAWEI Pura 70 Pro+")) }
     @Test fun modem() {
         val s = Settings("device.serial=DRMYTEST00000001\n"); assertEquals("baseband=x\nimei0=861622538260554\nmeid0=A0000061A3E941\nimei1=863524070247833\nmeid1=A0000061A3EE12\n", Identity.modem(s, "x"))

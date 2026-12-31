@@ -2044,3 +2044,20 @@
     return result;
 +#endif
  }
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -6,1 +6,2 @@
+ #include "vn_ring.h"
++#include "util/log.h"
+@@ -464,6 +465,10 @@
+    vn_ring_store_tail(ring);
+    const VkRingStatusFlagsMESA status = vn_ring_load_status(ring);
+    if (status & VK_RING_STATUS_FATAL_BIT_MESA) {
+-      vn_log(NULL, "vn_ring_submit abort on fatal");
++      mesa_log(MESA_LOG_ERROR, "MESA-VIRTIO",
++               "vn_ring_submit abort on fatal: ring=%" PRIu64
++               " status=0x%x head=%u tail=%u size=%u buffers=%u",
++               ring->id, status, vn_ring_load_head(ring), ring->cur,
++               ring->buffer_size, cs->buffer_count);
+       abort();
+    }

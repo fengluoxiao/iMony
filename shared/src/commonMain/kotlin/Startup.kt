@@ -39,6 +39,14 @@ class Startup {
         awaited.find(e)?.let { wanted += it.groupValues[1]; return }
         if ("All boot events are fired" in e) { up = true; return }
         mark.find(e)?.let { val n = it.groupValues[1]; reached += n; if (n == "lockscreen.ready" || n == "launcher.ready") up = true; return }
+        sceneBoardPanic.find(e)?.let { x ->
+            if (!up && fault == null) {
+                val line = x.value
+                val f = Fault(Fault.Kind.CRASH, "SceneBoard", "reboot.panic", listOf(line))
+                fault = f; last = f
+            }
+            return
+        }
         val x = ended.find(e) ?: return; val (n, how, k) = x.destructured; if (up || n !in vital || how == "code" && k == "0" || how == "signal" && k == "15") return
         val line = "$n: $how $k"; val killed = how == "signal" && k == "9"; val c = (if (killed) shot else own).let { m -> ((m[n] ?: 0) + 1).also { m[n] = it } }; val f = Fault(if (killed) Fault.Kind.KILLED else Fault.Kind.CRASH, n, "$how $k", listOf(line))
         // init itself ends the others when one of them has ended, so being killed counts only where none ended by itself
@@ -63,6 +71,6 @@ class Startup {
         /** Without these there is no picture. */
         val vital = setOf("render_service", "composer_host", "allocator_host", "samgr", "hdf_devmgr", "foundation", "appspawn", "param_watcher")
         private val entry = Regex("<\\d>"); private val begun = Regex("ServiceStart started info (\\S+?)\\(pid"); private val awaited = Regex("ServiceLaunch name: bootevent\\.([\\w.]+)")
-        private val mark = Regex("Handle set param .*key: bootevent\\.([\\w.]+)"); private val ended = Regex("Child process (\\S+?)\\(pid \\d+\\) exit with (signal|code) : (\\d+)"); private val unknown = Regex("device \\(.*\\) is unsupported")
+        private val mark = Regex("Handle set param .*key: bootevent\\.([\\w.]+)"); private val ended = Regex("Child process (\\S+?)\\(pid \\d+\\) exit with (signal|code) : (\\d+)"); private val sceneBoardPanic = Regex("DoRebootPanic panic caused by reboot\\.panic: reboot,panic:SceneBoard exits \\d+times in \\d+ms"); private val unknown = Regex("device \\(.*\\) is unsupported")
     }
 }
