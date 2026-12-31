@@ -1,0 +1,94 @@
+// Host-side regression test for the Android display peer. A temporary missing
+// Surface must release the guest's synchronous frame instead of ending the
+// display connection.
+#define sendmsg screen_test_sendmsg
+#define shutdown screen_test_shutdown
+#define __errno screen_test_errno
+#define eventfd screen_test_eventfd
+#include "../native/screen.cc"
+
+struct Sent {
+    u32 type,n;
+    u64 seq;
+    size_t bytes;
+};
+static Sent sent[8];
+static int sent_n,shutdowns,test_errno;
+
+extern "C" ssize_t screen_test_sendmsg(int,const msghdr*h,int){
+    if(!h||h->iovlen!=1||sent_n==8)return -1;
+    Sent&s=sent[sent_n++];
+    s.bytes=h->iov[0].n;
+    s.type=s.seq=s.n=0;
+    if(s.bytes>=sizeof(DMsg)){
+        DMsg m;
+        memcpy(&m,h->iov[0].b,sizeof m);
+        s.type=m.type; s.n=m.n; s.seq=m.seq;
+    }
+    return (ssize_t)s.bytes;
+}
+extern "C" int screen_test_shutdown(int,int){ shutdowns++; return 0; }
+extern "C" int*screen_test_errno(){ return &test_errno; }
+extern "C" int screen_test_eventfd(u32,int){ return -1; }
+
+extern "C" int __android_log_print(int,const char*,const char*,...){ return 0; }
+extern "C" {
+Tx*ASurfaceTransaction_create(){ return nullptr; }
+void ASurfaceTransaction_delete(Tx*){}
+void ASurfaceTransaction_apply(Tx*){}
+void ASurfaceTransaction_setCrop(Tx*,SC*,const ARect&){}
+void ASurfaceTransaction_setVisibility(Tx*,SC*,signed char){}
+void ASurfaceTransaction_setDesiredPresentTime(Tx*,long){}
+void ASurfaceTransaction_setZOrder(Tx*,SC*,int){}
+void ASurfaceTransaction_setGeometry(Tx*,SC*,const ARect&,const ARect&,int){}
+void ASurfaceTransaction_setBuffer(Tx*,SC*,AHB*,int){}
+void ASurfaceTransaction_setBufferAlpha(Tx*,SC*,float){}
+void ASurfaceTransaction_setBufferTransparency(Tx*,SC*,signed char){}
+void ASurfaceTransaction_setColor(Tx*,SC*,float,float,float,float,int){}
+void ASurfaceTransaction_setOnComplete(Tx*,void*,void(*)(void*,Stats*)){}
+void ASurfaceTransaction_setFrameRate(Tx*,SC*,float,signed char){}
+void ASurfaceTransaction_reparent(Tx*,SC*,SC*){}
+void ASurfaceControl_acquire(SC*){}
+void ASurfaceControl_release(SC*){}
+void AHardwareBuffer_describe(const AHB*,AHBDesc*){}
+void AHardwareBuffer_release(AHB*){}
+int AHardwareBuffer_lock(AHB*,u64,int,const ARect*,void**){ return -1; }
+int AHardwareBuffer_unlock(AHB*,int*){ return 0; }
+void ASurfaceTransactionStats_getASurfaceControls(Stats*,SC***controls,size_t*n){
+    if(controls)*controls=nullptr;
+    if(n)*n=0;
+}
+void ASurfaceTransactionStats_releaseASurfaceControls(SC**){}
+int ASurfaceTransactionStats_getPreviousReleaseFenceFd(Stats*,SC*){ return -1; }
+}
+
+static int fail(const char*what){
+    static const char*names[]={
+        "?", "D_ALLOC", "D_FREE", "D_DISPLAY", "D_SHOW", "D_HELLO",
+        "D_VSYNC", "D_DONE", "D_AUDIO", "D_VIDEO", "D_POWER", "D_CAMERA",
+        "D_MIC", "D_PLAIN", "D_VIBRATOR", "D_LIGHT", "D_SENSOR", "D_WIFI",
+        "D_RELEASE_FAILED"
+    };
+    const char*type=sent_n&&sent[0].type<sizeof names/sizeof*names
+        ?names[sent[0].type]:"unknown";
+    write(2,what,strlen(what));
+    write(2,": reply=",8);
+    write(2,type,strlen(type));
+    write(2,"\n",1);
+    return 1;
+}
+
+int main(){
+    W=640; H=480; HZ=60; DPI=160;
+    visible=false; root=nullptr;
+    DisplayLink link=display_open(7,true);
+    int fds[1]={-1};
+    for(u64 seq=1;seq<=2;seq++){
+        DMsg m={};
+        m.type=D_SHOW; m.n=1; m.seq=seq; m.l[0].fence=-1;
+        show(link,m,D_HEAD+sizeof(DLayer),fds,0);
+        if(sent_n!=(int)seq||sent[seq-1].type!=D_DONE||sent[seq-1].seq!=seq||shutdowns)
+            return fail("temporary missing Surface broke synchronous display");
+    }
+    return 0;
+}

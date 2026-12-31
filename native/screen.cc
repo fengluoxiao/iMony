@@ -165,7 +165,13 @@ static void show(DisplayLink link,DMsg&m,size_t bytes,int*fds,int nf){
   else for(int i=0;i<nf;i++){ pollfd q={fds[i],1,0}; poll(&q,1,1000); }
   if(pace&&pace*2<=HZ){ static u64 before; timespec x; clock_gettime(1,&x); u64 at=(u64)x.s*1000000000+(u64)x.n,next=before+1000000000/(u32)pace; if(next>at&&next-at<100000000){ usleep((u32)((next-at)/1000)); at=next; } before=at; } // small, in the app's pages: HarmonyOS waits with the next picture until this one was taken
   sl.lock(); if(!display_current(link)){ sl.unlock(); close_fences(fds,nf); return; }
-  if(!visible||!root){ const char*error=link.sync?"surface unavailable":nullptr; if(link.sync)LOG("Virtio display frame %llu dropped: %s",(unsigned long long)m.seq,error); sl.unlock(); close_fences(fds,nf); finish_frame(link,m.seq,error); return; }
+  if(!visible||!root){
+    // A Surface can disappear briefly while Android replaces it. The frame is
+    // dropped, but its buffers are still free, so synchronous display release
+    // must continue instead of turning this into a permanent protocol failure.
+    if(link.sync)LOG("Virtio display frame %llu dropped: surface unavailable",(unsigned long long)m.seq);
+    sl.unlock(); close_fences(fds,nf); finish_frame(link,m.seq); return;
+  }
   Tx*t=ASurfaceTransaction_create(); if(!t){ sl.unlock(); close_fences(fds,nf); finish_frame(link,m.seq,"SurfaceControl transaction allocation failed"); return; }
   Flight*f=new Flight{}; f->link=link; f->seq=m.seq; shown_sync=link.sync; bool used[D_MAXL]={}; if(m.n>D_MAXL)m.n=D_MAXL; now_n=m.n; memcpy(now_l,m.l,m.n*sizeof(DLayer));
   // A newly-created child of a SurfaceView is not guaranteed to inherit the

@@ -87,6 +87,8 @@ jobs:
           venus: ${{ inputs.venus || 'yes' }}
       - name: Virtio display protocol
         run: sh tests/display-sync.sh
+      - name: Virtio display surface recovery
+        run: sh tests/screen-sync.sh
       - name: Build the Venus guest smoke test
         if: env.BUILD_VENUS == 'yes'
         run: sh tests/venus-smoke.sh
