@@ -78,18 +78,21 @@ static bool wait_release_fd(int fd){
 
 static bool readback(int fd){
   void*p=mmap(nullptr,stride*height,PROT_READ,MAP_SHARED,fd,0);
-  if(p==MAP_FAILED){ printf("CPU readback skipped: dma-buf mmap: %s\n",strerror(errno)); return true; }
+  if(p==MAP_FAILED){ printf("FAIL: dma-buf readback mmap: %s\n",strerror(errno)); return false; }
   dma_buf_sync sync={DMA_BUF_SYNC_START|DMA_BUF_SYNC_READ};
   int r; do r=ioctl(fd,DMA_BUF_IOCTL_SYNC,&sync); while(r<0&&errno==EINTR);
-  if(r<0){ printf("CPU readback skipped: dma-buf CPU access: %s\n",strerror(errno)); munmap(p,stride*height); return true; }
+  if(r<0&&errno!=ENOTTY&&errno!=EINVAL){ printf("FAIL: begin dma-buf CPU readback: %s\n",strerror(errno)); munmap(p,stride*height); return false; }
+  const bool synced=r==0;
   const u8 expected[]={255,0,0,255}; const u8*base=(const u8*)p;
   bool match=true;
   for(u32 y=0;y<height&&match;y++)for(u32 x=0;x<width;x++){
     const u8*pixel=base+y*stride+x*4;
     if(memcmp(pixel,expected,4)){ printf("FAIL: readback at %u,%u: %u %u %u %u, expected 255 0 0 255\n",x,y,(u32)pixel[0],(u32)pixel[1],(u32)pixel[2],(u32)pixel[3]); match=false; break; }
   }
-  sync.flags=DMA_BUF_SYNC_END|DMA_BUF_SYNC_READ;
-  do r=ioctl(fd,DMA_BUF_IOCTL_SYNC,&sync); while(r<0&&errno==EINTR);
+  if(synced){
+    sync.flags=DMA_BUF_SYNC_END|DMA_BUF_SYNC_READ;
+    do r=ioctl(fd,DMA_BUF_IOCTL_SYNC,&sync); while(r<0&&errno==EINTR);
+  }else r=0;
   munmap(p,stride*height);
   if(r<0){ printf("FAIL: end dma-buf CPU access: %s\n",strerror(errno)); return false; }
   if(match)puts("CPU readback: all pixels match the GPU clear");
@@ -270,14 +273,12 @@ static int run(){
   DEVICE(vkCreateImage); DEVICE(vkCreateCommandPool); DEVICE(vkAllocateCommandBuffers); DEVICE(vkBeginCommandBuffer); DEVICE(vkCmdPipelineBarrier); DEVICE(vkCmdClearColorImage); DEVICE(vkEndCommandBuffer);
   puts("Creating an image from the Android fd through the OHOS native-buffer bridge");
   TRY("vkCreateImage(OHOS native buffer)",vkCreateImage(v.device,&image_ci,nullptr,&v.image));
-  DEVICE(vkGetImageDrmFormatModifierPropertiesEXT); DEVICE(vkGetImageSubresourceLayout);
-  VkImageDrmFormatModifierPropertiesEXT mod={VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT};
-  TRY("vkGetImageDrmFormatModifierPropertiesEXT",vkGetImageDrmFormatModifierPropertiesEXT(v.device,v.image,&mod));
-  if(mod.drmFormatModifier!=DRM_FORMAT_MOD_LINEAR){ printf("FAIL: expected linear screen image, got modifier %#llx\n",(unsigned long long)mod.drmFormatModifier); return 1; }
-  VkImageSubresource plane={VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT,0,0};
+  DEVICE(vkGetImageSubresourceLayout);
+  VkImageSubresource plane={VK_IMAGE_ASPECT_COLOR_BIT,0,0};
   VkSubresourceLayout layout={}; vkGetImageSubresourceLayout(v.device,v.image,&plane,&layout);
-  printf("Imported image: linear modifier, rowPitch=%llu, offset=%llu\n",(unsigned long long)layout.rowPitch,(unsigned long long)layout.offset);
-  if(layout.rowPitch!=stride||layout.offset){ puts("FAIL: imported image layout differs from the Android buffer"); return 1; }
+  printf("Venus linear shadow image: rowPitch=%llu, offset=%llu, size=%llu\n",(unsigned long long)layout.rowPitch,(unsigned long long)layout.offset,(unsigned long long)layout.size);
+  const u64 used=(u64)(height-1)*layout.rowPitch+(u64)width*4;
+  if(layout.rowPitch<(u64)width*4||layout.size<used){ puts("FAIL: linear shadow image layout is too small for RGBA8"); return 1; }
   VkCommandPoolCreateInfo pool_ci={VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,nullptr,0,family};
   TRY("vkCreateCommandPool",vkCreateCommandPool(v.device,&pool_ci,nullptr,&v.pool));
   VkCommandBufferAllocateInfo cb_ai={VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,nullptr,v.pool,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1};
