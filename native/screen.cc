@@ -43,8 +43,8 @@ struct DisplayLink{ u64 epoch; bool sync; }; static Lk cl; static int comp=-1; s
 // The synchronous peer has one outstanding frame; a surface detach can add more previous buffers to release.
 static u64 pending_release,last_release; static u32 retiring; static bool release_ready,release_failed;
 // A Surface replacement can briefly leave no root. Keep the synchronous frame
-// producer-owned during that gap; the guest stops waiting for D_DONE after 6s.
-static u64 surface_grace_ns=3000000000ull; static bool surface_stalled; // sl is held
+// producer-owned during that gap; the guest waits up to 15s for D_DONE.
+static u64 surface_grace_ns=D_DISPLAY_SURFACE_GRACE_NS; static u64 surface_stalled_epoch; static bool surface_stalled; // sl is held
 static bool reply(u32 type,u64 seq,int how=0x4000){ DMsg m; memset(&m,0,D_HEAD); m.type=type; m.seq=seq; return put(comp,m,D_HEAD,-1,how); }
 static bool active(DisplayLink link){ return comp>=0&&link.epoch&&display.epoch==link.epoch; } // cl is held
 static DisplayLink display_link(){ cl.lock(); DisplayLink link=comp<0?DisplayLink{}:display; cl.unlock(); return link; }
@@ -170,8 +170,9 @@ static void show(DisplayLink link,DMsg&m,size_t bytes,int*fds,int nf){
   else for(int i=0;i<nf;i++){ pollfd q={fds[i],1,0}; poll(&q,1,1000); }
   if(pace&&pace*2<=HZ){ static u64 before; timespec x; clock_gettime(1,&x); u64 at=(u64)x.s*1000000000+(u64)x.n,next=before+1000000000/(u32)pace; if(next>at&&next-at<100000000){ usleep((u32)((next-at)/1000)); at=next; } before=at; } // small, in the app's pages: HarmonyOS waits with the next picture until this one was taken
   sl.lock();
+  if(visible&&root){ surface_stalled=false; surface_stalled_epoch=0; }
   bool surface_waited=false;
-  while((!visible||!root)&&link.sync&&!surface_stalled&&surface_deadline){
+  while((!visible||!root)&&link.sync&&!(surface_stalled&&surface_stalled_epoch==link.epoch)&&surface_deadline){
     const u64 now=mono();
     if(!display_current(link)){ sl.unlock(); close_fences(fds,nf); return; }
     if(!now||now>=surface_deadline)break;
@@ -183,7 +184,7 @@ static void show(DisplayLink link,DMsg&m,size_t bytes,int*fds,int nf){
   if(!display_current(link)){ sl.unlock(); close_fences(fds,nf); return; }
   if(!visible||!root){
     if(link.sync){
-      surface_stalled=true;
+      surface_stalled=true; surface_stalled_epoch=link.epoch;
       const u64 now=mono(),waited=frame_at&&now?now-frame_at:0;
       LOG("Virtio display frame %llu dropped after %llu ms: surface unavailable",(unsigned long long)m.seq,(unsigned long long)(waited/1000000));
     }

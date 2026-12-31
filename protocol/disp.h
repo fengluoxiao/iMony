@@ -4,7 +4,9 @@ typedef __UINT64_TYPE__ u64; typedef __INT64_TYPE__ i64_; typedef __UINT32_TYPE_
 #define MSHDISP "/dev/unix/socket/mshdisp"
 enum { D_ALLOC=1, D_FREE, D_DISPLAY, D_SHOW, D_HELLO, D_VSYNC, D_DONE, D_AUDIO, D_VIDEO, D_POWER, D_CAMERA, D_MIC, D_PLAIN, D_VIBRATOR, D_LIGHT, D_SENSOR, D_WIFI, D_RELEASE_FAILED };  // D_CAMERA: CMsg (cam.h); D_VIBRATOR: VibMsg (vib.h); D_SENSOR: SenCmd/SenEv (sen.h); D_WIFI: WifiCmd (wifi.h)
 // D_DISPLAY and D_HELLO use n to negotiate waiting for Android's release instead of making a guest fence. D_RELEASE_FAILED carries the failed frame's seq.
-enum { D_DISPLAY_SYNC_RELEASE=1 };
+// Keep the negotiation value unchanged so older peers still recognise it. The guest waits past the Surface grace for transaction completion.
+enum { D_DISPLAY_SYNC_RELEASE=1, D_DISPLAY_RELEASE_TIMEOUT_SECONDS=15 };
+#define D_DISPLAY_SURFACE_GRACE_NS 10000000000ull
 //  // D_POWER n: 0 HarmonyOS' screen is on, else off; D_LIGHT n: how bright HarmonyOS wants the panel
 // D_PLAIN size: memory of so many bytes for a picture that is never shown -> its file. Asked for where the phone has no /dev/dma_heap (kernels before 5.10, which had ION); it lives as long as its files.
 enum { D_MAXL=12, D_META=8192 };

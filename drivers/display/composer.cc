@@ -23,7 +23,7 @@ static void fail_release(const char*why){
 static bool wait_release(u64 seq){
   if(sync_failed)return false;
   if(sync_done>=seq)return true;
-  timespec until; if(clock_gettime(CLOCK_REALTIME,&until)){ fail_release("cannot get wait deadline"); return false; } until.tv_sec+=6;
+  timespec until; if(clock_gettime(CLOCK_REALTIME,&until)){ fail_release("cannot get wait deadline"); return false; } until.tv_sec+=D_DISPLAY_RELEASE_TIMEOUT_SECONDS;
   while(!sync_failed&&sync_done<seq)if(pthread_cond_timedwait(&CV,&M,&until)&&sync_done<seq){ fail_release("timed out waiting for Android"); break; }
   return !sync_failed;
 }

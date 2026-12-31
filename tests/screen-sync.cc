@@ -83,10 +83,18 @@ static int fail(const char*what){
     return 1;
 }
 
-static void*new_surface(void*){
-    usleep(30000);
+static void wait_us(u64 us){
+    while(us){
+        u32 part=us>1000000?1000000:(u32)us;
+        if(usleep(part))break;
+        us-=part;
+    }
+}
+
+static void*new_surface(void*arg){
+    wait_us((u64)arg);
     sl.lock();
-    root=(SC*)1; for(auto&s:sc)s=(SC*)2; visible=true; surface_stalled=false;
+    root=(SC*)1; for(auto&s:sc)s=(SC*)2; visible=true;
     sl.unlock();
     return nullptr;
 }
@@ -96,6 +104,10 @@ static void reset_messages(){
 }
 
 int main(){
+    static_assert(D_DISPLAY_SURFACE_GRACE_NS==10000000000ull);
+    static_assert(D_DISPLAY_RELEASE_TIMEOUT_SECONDS==15);
+    if(surface_grace_ns!=D_DISPLAY_SURFACE_GRACE_NS)
+        return fail("native Surface grace does not use the shared constant");
     W=640; H=480; HZ=60; DPI=160;
     viewport.fit(W,H,W,H,0);
 
@@ -113,19 +125,22 @@ int main(){
             return fail("temporary missing Surface broke synchronous display");
     }
 
-    // A replacement Surface inside the grace period must receive the original
-    // producer-owned frame. D_DONE waits until that transaction completes.
+    // A replacement Surface 5.614s after the frame must still receive the
+    // original producer-owned frame. D_DONE waits until that transaction
+    // completes.
     reset_messages();
     DisplayLink next=display_open(8,true); reset_messages();
-    surface_grace_ns=500000000ull; surface_stalled=false; transactions_ready=true;
+    // A stalled connection must not suppress the grace period of the next
+    // display session, and a returning Surface must clear the state itself.
+    surface_grace_ns=D_DISPLAY_SURFACE_GRACE_NS; surface_stalled=true; surface_stalled_epoch=link.epoch; transactions_ready=true;
     visible=false; root=nullptr;
     long thread;
-    if(pthread_create(&thread,nullptr,new_surface,nullptr))return fail("could not create Surface replacement thread");
+    if(pthread_create(&thread,nullptr,new_surface,(void*)5614000ull))return fail("could not create Surface replacement thread");
     DMsg m={};
     m.type=D_SHOW; m.n=1; m.seq=1; m.l[0].fence=-1; m.l[0].dst[2]=W; m.l[0].dst[3]=H; m.l[0].flags=1; m.l[0].alpha=1; m.l[0].color=0xffffff;
     show(next,m,D_HEAD+sizeof(DLayer),fds,0);
     if(pthread_join(thread,nullptr))return fail("could not join Surface replacement thread");
-    if(applies!=1||sent_n||!complete_cb||pending_release!=1||shutdowns)
+    if(applies!=1||sent_n||!complete_cb||pending_release!=1||shutdowns||surface_stalled)
         return fail("replacement Surface did not hold the synchronous frame");
     complete_cb(complete_arg,(Stats*)1);
     if(sent_n!=1||sent[0].type!=D_DONE||sent[0].seq!=1||shutdowns)
