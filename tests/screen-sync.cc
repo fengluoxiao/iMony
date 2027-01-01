@@ -17,6 +17,8 @@ static void(*complete_cb)(void*,Stats*);
 static void*complete_arg;
 static bool transactions_ready;
 static int applies;
+static float frame_rates[8];
+static int frame_rate_n;
 
 extern "C" int pthread_join(long,void**);
 
@@ -51,7 +53,7 @@ void ASurfaceTransaction_setBufferAlpha(Tx*,SC*,float){}
 void ASurfaceTransaction_setBufferTransparency(Tx*,SC*,signed char){}
 void ASurfaceTransaction_setColor(Tx*,SC*,float,float,float,float,int){}
 void ASurfaceTransaction_setOnComplete(Tx*,void*arg,void(*cb)(void*,Stats*)){ complete_arg=arg; complete_cb=cb; }
-void ASurfaceTransaction_setFrameRate(Tx*,SC*,float,signed char){}
+void ASurfaceTransaction_setFrameRate(Tx*,SC*,float rate,signed char){ if(frame_rate_n<8)frame_rates[frame_rate_n++]=rate; }
 void ASurfaceTransaction_reparent(Tx*,SC*,SC*){}
 void ASurfaceControl_acquire(SC*){}
 void ASurfaceControl_release(SC*){}
@@ -100,7 +102,7 @@ static void*new_surface(void*arg){
 }
 
 static void reset_messages(){
-    sent_n=shutdowns=applies=0; complete_cb=nullptr; complete_arg=nullptr;
+    sent_n=shutdowns=applies=frame_rate_n=0; complete_cb=nullptr; complete_arg=nullptr;
 }
 
 int main(){
@@ -145,5 +147,45 @@ int main(){
     complete_cb(complete_arg,(Stats*)1);
     if(sent_n!=1||sent[0].type!=D_DONE||sent[0].seq!=1||shutdowns)
         return fail("replacement Surface did not release the synchronous frame");
+
+    // Synchronous display is capped at 60 Hz, including fractional cadences
+    // from 90 Hz. The guest advertises the same rate it receives in beats.
+    const struct { int source,requested,want; bool sync; } rates[]={
+        {120,120,60,true},{90,90,60,true},{60,60,60,true},
+        {120,120,120,false},{90,90,90,false},{60,60,60,false}
+    };
+    for(const auto&r:rates){
+        if(refresh_hz(r.requested,r.sync)!=r.want)
+            return fail("negotiated D_HELLO rate did not match the display mode");
+    }
+    for(const auto&r:rates){
+        u64 credit=0;
+        int emitted=0;
+        for(int i=0;i<r.source;i++)if(emit_beat((u32)r.source,(u32)r.want,credit))emitted++;
+        if(emitted!=r.want)return fail("refresh beat cadence did not preserve its negotiated rate");
+    }
+    u64 credit=0; int emitted=0;
+    for(int i=0;i<120;i++)if(emit_beat(120,30,credit))emitted++;
+    if(emitted!=30)return fail("hidden startup beats no longer preserve 30 Hz");
+    const struct { int requested,want; bool sync; } hints[]={
+        {120,60,true},{90,60,true},{60,60,true},{120,120,false},{90,90,false}
+    };
+    for(int i=0;i<D_MAXL;i++){ shown[i]=false; sc[i]=nullptr; }
+    sc[0]=(SC*)2;
+    for(const auto&h:hints){
+        DLayer d={}; d.dst[2]=W; d.dst[3]=H; d.flags=1; d.alpha=1; d.color=0xffffff;
+        shown[0]=false; frame_hint[0]=0; frame_rate_n=0; pace=h.requested;
+        if(!layer(nullptr,0,d,nullptr,h.sync)||frame_rate_n!=1||frame_rates[0]!=(float)h.want)
+            return fail("Surface frame-rate hint did not match the negotiated display rate");
+    }
+    DLayer d={}; d.dst[2]=W; d.dst[3]=H; d.flags=1; d.alpha=1; d.color=0xffffff;
+    frame_rate_n=0; shown[0]=true; frame_hint[0]=120; pace=120;
+    if(!layer(nullptr,0,d,nullptr,true)||frame_rate_n!=1||frame_rates[0]!=60)
+        return fail("Surface frame-rate hint did not update when the synchronous link opened");
+    now_n=1; now_l[0]=d; root=(SC*)1; sc[0]=(SC*)2;
+    shown[0]=false; frame_hint[0]=0; frame_rate_n=0; applies=0; pace=120;
+    again();
+    if(applies!=1||frame_rate_n!=1||frame_rates[0]!=60)
+        return fail("restored Surface frame-rate hint did not follow the current display link");
     return 0;
 }

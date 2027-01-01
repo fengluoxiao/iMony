@@ -38,8 +38,9 @@ static int get(int s,DMsg&m,int*fds,int cap,size_t&bytes){ iovec v={&m,sizeof m}
   if(r<(ssize_t)D_HEAD||(h.flags&0x28)||extra){ for(int i=0;i<n;i++)close(fds[i]); return -1; } // MSG_TRUNC | MSG_CTRUNC
   bytes=(size_t)r; return n; }
 // ---- the screen ----
-static SC*root,*sc[D_MAXL]; static Win*cur_win; static u64 onsc[D_MAXL]; static bool shown[D_MAXL],shown_sync; static Lk sl; static int W,H,HZ=120,DPI=400; static u64 frames,pulse; /* pulse: when the last picture came and which it was, in one number (Rate.kt) */ static bool visible;
+static SC*root,*sc[D_MAXL]; static Win*cur_win; static u64 onsc[D_MAXL]; static bool shown[D_MAXL],shown_sync; static int frame_hint[D_MAXL]; static Lk sl; static int W,H,HZ=120,DPI=400; static u64 frames,pulse; /* pulse: when the last picture came and which it was, in one number (Rate.kt) */ static bool visible;
 struct DisplayLink{ u64 epoch; bool sync; }; static Lk cl; static int comp=-1; static DisplayLink display;
+static int refresh_hz(int hz,bool sync){ return sync&&hz>60?60:hz; }
 // The synchronous peer has one outstanding frame; a surface detach can add more previous buffers to release.
 static u64 pending_release,last_release; static u32 retiring; static bool release_ready,release_failed;
 // A Surface replacement can briefly leave no root. Keep the synchronous frame
@@ -135,11 +136,12 @@ static void complete(void*p,Stats*st){ Flight*f=(Flight*)p;
 static u64 beat_at,beat_len=8333333,slot;
 static u64 next_slot(){ timespec x; clock_gettime(1,&x); u64 now=(u64)x.s*1000000000+(u64)x.n,l=__atomic_load_n(&beat_len,__ATOMIC_RELAXED),b=__atomic_load_n(&beat_at,__ATOMIC_RELAXED),at=now+l*3/4; if(!b||now>b+1000000000)return 0; u64 t=b+(at>b?(at-b+l-1)/l:0)*l; if(t<slot+l/2)t+=l*((slot+l/2-t)/l+1); if(t>at+l*3)t=at; slot=t; return t-l/2; }
 static Viewport viewport;
-static bool layer(Tx*t,u32 i,const DLayer&d,int*fence){
+static bool layer(Tx*t,u32 i,const DLayer&d,int*fence,bool sync){
   SC*s=sc[i]; ARect dst=viewport.place({d.dst[0],d.dst[1],d.dst[0]+d.dst[2],d.dst[1]+d.dst[3]});
   if(!s||dst.l>=dst.r||dst.t>=dst.b)return false;
   Buf*b=d.flags&1?nullptr:buf_get(d.ino,1); if(!b&&!(d.flags&1)){ static int said; if(said++<10)LOG("unknown buffer %llu",(unsigned long long)d.ino); return false; }
-  ASurfaceTransaction_setZOrder(t,s,(int)i+1); if(!shown[i]){ ASurfaceTransaction_setVisibility(t,s,1); shown[i]=true; ASurfaceTransaction_setFrameRate(t,s,(float)(pace?pace:HZ),0); }
+  ASurfaceTransaction_setZOrder(t,s,(int)i+1); if(!shown[i]){ ASurfaceTransaction_setVisibility(t,s,1); shown[i]=true; }
+  const int hz=refresh_hz(pace?pace:HZ,sync); if(frame_hint[i]!=hz){ ASurfaceTransaction_setFrameRate(t,s,(float)hz,0); frame_hint[i]=hz; }
   if(b){
     ARect src={d.crop[0],d.crop[1],d.crop[0]+d.crop[2],d.crop[1]+d.crop[3]};
     if(!onsc[i]){ ASurfaceTransaction_setCrop(t,s,{}); ASurfaceTransaction_setColor(t,s,0,0,0,0,0); }
@@ -198,7 +200,7 @@ static void show(DisplayLink link,DMsg&m,size_t bytes,int*fds,int nf){
   // transaction as the first buffer, so the first accepted frame is visible.
   ASurfaceTransaction_setVisibility(t,root,1); ASurfaceTransaction_setCrop(t,root,viewport.place({0,0,W,H}));
   for(u32 i=0;i<m.n;i++){ DLayer&d=m.l[i]; u64 old=onsc[i];
-    if(!layer(t,i,d,d.fence>=0&&d.fence<nf?&fds[d.fence]:nullptr))continue;
+    if(!layer(t,i,d,d.fence>=0&&d.fence<nf?&fds[d.fence]:nullptr,link.sync))continue;
     f->l[f->n++]={sc[i],old}; used[i]=true; }
   for(int i=0;i<D_MAXL;i++)if(!used[i]&&shown[i]){ ASurfaceTransaction_setVisibility(t,sc[i],0); ASurfaceTransaction_setBuffer(t,sc[i],nullptr,-1); f->l[f->n].s=sc[i]; f->l[f->n++].old=onsc[i]; onsc[i]=0; shown[i]=false; }
   if(!f->n){ LOG("Virtio display frame %llu has no valid layers",(unsigned long long)m.seq); delete f; ASurfaceTransaction_delete(t); sl.unlock(); close_fences(fds,nf); finish_frame(link,m.seq,"no valid display layers"); return; }
@@ -220,25 +222,32 @@ static bool detach_root(DisplayLink link){ // sl is held
   }
   if(f){ retire_begin(f->link); ASurfaceTransaction_setOnComplete(t,f,complete); }
   ASurfaceTransaction_reparent(t,root,nullptr); ASurfaceTransaction_apply(t); ASurfaceTransaction_delete(t);
-  for(int i=0;i<D_MAXL;i++){ if(onsc[i]&&(!strict||!sc[i]))buf_drop(onsc[i],1,false); if(sc[i])ASurfaceControl_release(sc[i]); sc[i]=nullptr; onsc[i]=0; shown[i]=false; over[i]=0; }
+  for(int i=0;i<D_MAXL;i++){ if(onsc[i]&&(!strict||!sc[i]))buf_drop(onsc[i],1,false); if(sc[i])ASurfaceControl_release(sc[i]); sc[i]=nullptr; onsc[i]=0; shown[i]=false; frame_hint[i]=0; over[i]=0; }
   ASurfaceControl_release(root); root=nullptr; shown_sync=false; return true;
 }
 // A new surface shows at once what the last one showed: HarmonyOS itself draws again only when something changes.
 static void again(){ Tx*t=ASurfaceTransaction_create(); ASurfaceTransaction_setCrop(t,root,viewport.place({0,0,W,H}));
-  for(u32 i=0;i<now_n;i++)layer(t,i,now_l[i],nullptr);
+  const bool sync=display_link().sync;
+  for(u32 i=0;i<now_n;i++)layer(t,i,now_l[i],nullptr,sync);
   ASurfaceTransaction_apply(t); ASurfaceTransaction_delete(t); }
 // Same surface, new size/rotation: move existing layers without re-binding buffers or leaking pins.
 static void refit(){ Tx*t=ASurfaceTransaction_create(); ASurfaceTransaction_setCrop(t,root,viewport.place({0,0,W,H}));
+  const bool sync=display_link().sync;
   for(u32 i=0;i<now_n;i++){
     if(!shown[i]||!sc[i])continue;
     const DLayer&d=now_l[i]; ARect dst=viewport.place({d.dst[0],d.dst[1],d.dst[0]+d.dst[2],d.dst[1]+d.dst[3]});
     if(dst.l>=dst.r||dst.t>=dst.b){ ASurfaceTransaction_setVisibility(t,sc[i],0); shown[i]=false; continue; }
     if(d.flags&1){ ARect bounds={0,0,dst.r-dst.l,dst.b-dst.t}; ASurfaceTransaction_setGeometry(t,sc[i],bounds,dst,0); ASurfaceTransaction_setCrop(t,sc[i],bounds); }
     else { ARect src={d.crop[0],d.crop[1],d.crop[0]+d.crop[2],d.crop[1]+d.crop[3]}; ASurfaceTransaction_setGeometry(t,sc[i],src,dst,viewport.turned(d.flags>>2&3)); }
+    const int hz=refresh_hz(pace?pace:HZ,sync); if(frame_hint[i]!=hz){ ASurfaceTransaction_setFrameRate(t,sc[i],(float)hz,0); frame_hint[i]=hz; }
   }
   ASurfaceTransaction_apply(t); ASurfaceTransaction_delete(t); }
 static bool unseen; // while HarmonyOS starts it is told to draw, slowly, though no surface is there: without the beat its start stands still at the first picture
-static void beat(u64 t,void*c){ AChoreographer_postFrameCallback64(c,beat,c); u64 d=t-beat_at; if(d>4000000&&d<45000000)__atomic_store_n(&beat_len,d,__ATOMIC_RELAXED); __atomic_store_n(&beat_at,t,__ATOMIC_RELAXED); static u32 turn; u32 per=(u32)((1000000000+beat_len/2)/beat_len),slow=visible?(u32)pace:30,every=slow&&per>slow?per/slow:1; if((visible||unseen)&&++turn%every==0)tell(D_VSYNC,t); }
+static bool emit_beat(u32 source,u32 target,u64&credit){
+  if(!source||!target||source<=target){ credit=0; return true; }
+  credit+=target; if(credit<source)return false; credit-=source; return true;
+}
+static void beat(u64 t,void*c){ AChoreographer_postFrameCallback64(c,beat,c); u64 d=t-beat_at; if(d>4000000&&d<45000000)__atomic_store_n(&beat_len,d,__ATOMIC_RELAXED); __atomic_store_n(&beat_at,t,__ATOMIC_RELAXED); static u64 credit; u32 per=(u32)((1000000000+beat_len/2)/beat_len),slow=visible?(u32)refresh_hz(pace?pace:HZ,display_link().sync):30; if(visible||unseen){ if(emit_beat(per,slow,credit))tell(D_VSYNC,t); } else credit=0; }
 // Hardly any work, but the picture waits for it: like Android's own display threads (nice -8)
 static void quick(){ syscall(140,0,0,-8); }
 static void*beats(void*){ quick(); ALooper_prepare(0); void*c=AChoreographer_getInstance(); AChoreographer_postFrameCallback64(c,beat,c); for(;;)ALooper_pollOnce(-1,nullptr,nullptr,nullptr); return nullptr; }
@@ -330,8 +339,9 @@ static void*serve(void*p){ int s=(int)(long)p; DMsg*m=new DMsg; Snd*snd=nullptr;
       const u64 start=sync?mono():0;
       while(!W){ if(sync){ u64 t=mono(); if(!start||!t||t-start>=4000000000ull)break; } usleep(20000); }
       if(!W)break;
-      m->type=D_HELLO; m->n=sync?D_DISPLAY_SYNC_RELEASE:0; m->w=W; m->h=H; m->hz=HZ; m->dpi=DPI; if(!put(s,*m,D_HEAD,-1))break;
-      quick(); link=display_open(s,sync); LOG("display driver connected: %dx%d %d Hz%s",W,H,HZ,sync?" (Virtio synchronous release)":""); continue;
+      const int hz=refresh_hz(HZ,sync);
+      m->type=D_HELLO; m->n=sync?D_DISPLAY_SYNC_RELEASE:0; m->w=W; m->h=H; m->hz=hz; m->dpi=DPI; if(!put(s,*m,D_HEAD,-1))break;
+      quick(); link=display_open(s,sync); LOG("display driver connected: %dx%d %d Hz%s",W,H,hz,sync?" (Virtio synchronous release)":""); continue;
     }
     if(m->type==D_ALLOC)alloc(s,*m); else if(m->type==D_PLAIN)plain(s,*m); else if(m->type==D_POWER){ if(m->n&&!off)let_go(__atomic_exchange_n(&slept,hold(),__ATOMIC_ACQ_REL)); off=m->n!=0; LOG("HarmonyOS' screen: %s",off?"off":"on"); } else if(m->type==D_LIGHT)lit((int)m->n); else if(m->type==D_AUDIO||m->type==D_MIC){ sound_end(snd); snd=sound(s,*m); } else if(m->type==D_CAMERA){ static void(*go)(int); if(!go)if(void*l=dlopen("libcam.so",2))go=(void(*)(int))dlsym(l,"cam_serve"); close_fences(fds,n); if(go)go(s); break; } else if(m->type==D_VIBRATOR){ close_fences(fds,n); vib_serve(s); break; } else if(m->type==D_SENSOR){ close_fences(fds,n); sen_serve(s); break; } else if(m->type==D_WIFI){ close_fences(fds,n); wifi_serve(s); break; } else if(m->type==D_VIDEO){ video(s,*m,n?fds[0]:-1); close_fences(fds,n); break; } else if(m->type==D_FREE)buf_drop(m->seq,0,true);
     close_fences(fds,n);
